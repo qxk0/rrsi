@@ -72,6 +72,17 @@ def _reply(content, finish_reason="stop"):
 
 
 class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):                                     # noqa: N802
+        self.server.seen.append({"path": self.path, "method": "GET",
+                                 "auth": self.headers.get("Authorization"),
+                                 "body": None})
+        out = json.dumps(self.server.models).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
     def do_POST(self):                                    # noqa: N802
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n)
@@ -79,7 +90,7 @@ class _Handler(BaseHTTPRequestHandler):
             body = json.loads(raw or b"{}")
         except json.JSONDecodeError:
             body = {"_unparsed": raw[:200].decode("utf-8", "replace")}
-        self.server.seen.append({"path": self.path,
+        self.server.seen.append({"path": self.path, "method": "POST",
                                  "auth": self.headers.get("Authorization"),
                                  "body": body})
         i = min(len(self.server.seen) - 1, len(self.server.replies) - 1)
@@ -96,9 +107,11 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def serving(replies):
+def serving(replies, models=None):
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     srv.replies, srv.seen = list(replies), []
+    srv.models = models or {"data": [{"id": "deepseek-flash"},
+                                     {"id": "deepseek-v4-pro"}]}
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
@@ -248,6 +261,34 @@ def test_ollama_style_empty_key_and_vertex_config_error():
             assert "RRSI_VERTEX_PROJECTS" in str(e)
         else:
             raise AssertionError("expected RuntimeError")
+
+
+def test_models_are_listed_and_a_stale_model_is_flagged():
+    """Model ids expire (`deepseek-chat` was retired in 2026 while
+    `deepseek-v4-flash` became `deepseek-flash`), and a stale id only shows up as
+    a 400 on the first paid call. One GET /models must answer it locally, and the
+    CLI must say so when the configured id is not in the provider's list."""
+    import subprocess
+    root = str(Path(__file__).resolve().parent.parent)
+    with serving([(200, {"choices": []})]) as (url, srv):
+        with env(RRSI_BACKEND="openai", RRSI_BASE_URL=url, RRSI_API_KEY="k",
+                 RRSI_SEARCH_MODEL="deepseek-chat"):
+            ids = llm.list_models()
+            assert ids == ["deepseek-flash", "deepseek-v4-pro"], ids
+            assert srv.seen[-1]["path"].endswith("/models"), srv.seen[-1]
+            assert srv.seen[-1]["auth"] == "Bearer k", srv.seen[-1]
+
+            e = dict(os.environ)
+            e.update({"RRSI_BACKEND": "openai", "RRSI_BASE_URL": url,
+                      "RRSI_API_KEY": "k", "RRSI_SEARCH_MODEL": "deepseek-chat"})
+            out = subprocess.run(
+                [sys.executable, "-m", "rrsi.llm", "--models"], cwd=root, env=e,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace")
+            text = out.stdout + out.stderr
+            assert "chat_urls" in text, text[:400]
+            assert "deepseek-flash" in text, text[:400]
+            assert "not in that list" in text, text[:600]
 
 
 if __name__ == "__main__":

@@ -367,6 +367,40 @@ def _timeout() -> float:
         return 600.0
 
 
+def list_models() -> list[str]:
+    """The model ids this endpoint actually serves. Costs no tokens.
+
+    Model ids expire (`deepseek-chat` was retired in 2026 while
+    `deepseek-v4-flash` became `deepseek-flash`), and a stale id fails as a 400
+    or 404 on the first paid call. One GET is cheaper than guessing, and the
+    answer comes from the provider rather than from a doc page.
+    """
+    if _backend() != "openai":
+        raise RuntimeError("--models needs the openai backend: this is a "
+                           "GET /models call, which Vertex does not expose here")
+    ids: list[str] = []
+    for base, key in _endpoints():
+        url = _chat_url(base)[:-len("/chat/completions")] + "/models"
+        req = urllib.request.Request(
+            url, method="GET",
+            headers={"Authorization": f"Bearer {key}",
+                     "User-Agent": "rrsi/0.1"})
+        try:
+            with urllib.request.urlopen(req, timeout=_timeout()) as r:
+                body = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(f"HTTP {e.code} from {url}: {detail}") from None
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise RuntimeError(f"cannot reach {url}: {e}") from None
+        rows = body.get("data") if isinstance(body, dict) else body
+        for row in rows or []:
+            mid = row.get("id") if isinstance(row, dict) else str(row)
+            if mid:
+                ids.append(mid)
+    return sorted(set(ids))
+
+
 # ------------------------------------------------------------------- budget
 class BudgetExceeded(RuntimeError):
     """A local spend limit was reached; nothing was sent for this attempt."""
@@ -430,7 +464,8 @@ def generate(prompt: str, system: str | None = None, max_retries: int = 6,
 
 if __name__ == "__main__":
     # `python3 -m rrsi.llm` reports the resolved configuration; add --ping to
-    # send one tiny call. Never spends a token without --ping.
+    # send one tiny call and --models to list the provider's model ids. Neither
+    # of the two spends tokens without being asked.
     import sys
     backend = _backend()
     try:
@@ -438,11 +473,25 @@ if __name__ == "__main__":
                      if backend == "vertex" else [u for u, _ in _endpoints()])
     except RuntimeError as e:
         endpoints = [f"<unconfigured: {e}>"]
+    chat_urls = ([] if backend == "vertex"
+                 else [_chat_url(u) for u in endpoints if not u.startswith("<")])
     print(json.dumps({"backend": backend, "model": _resolve_model(None),
-                      "endpoints": endpoints}, indent=1))
+                      "endpoints": endpoints, "chat_urls": chat_urls}, indent=1))
+    if "--models" in sys.argv[1:]:
+        try:
+            ids = list_models()
+        except Exception as e:                              # noqa: BLE001
+            print(f"--models failed: {e}")
+        else:
+            print("\nmodels this endpoint serves:")
+            for mid in ids:
+                print(f"  {mid}")
+            if ids and _resolve_model(None) not in ids:
+                print(f"\n  ! RRSI_SEARCH_MODEL is {_resolve_model(None)!r}, "
+                      f"which is not in that list; the first call will fail")
     if "--ping" in sys.argv[1:]:
         print(generate("Reply with exactly: OK", max_tokens=16))
     elif not endpoints or endpoints[0].startswith("<unconfigured"):
         print("configure an endpoint first: RRSI_VERTEX_PROJECTS, or "
               "RRSI_BACKEND=openai with RRSI_BASE_URL / RRSI_API_KEY "
-              "(add --ping to send a test call)")
+              "(add --ping to send a test call, --models to list model ids)")
