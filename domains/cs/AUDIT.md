@@ -1,0 +1,183 @@
+# Pre-flight audit — before spending a single token
+
+Scope: `policy.py` (the `LLMPolicy` path), `adapter.py` (the trial contract),
+`tasks.py` (the graders), and the `rrsi.llm` boundary they both depend on.
+Question asked: *would a paid run fail for reasons that have nothing to do with
+the harness?*
+
+Three of the findings below are blockers — with them in place the LLM path
+scores 0 on every ticket and looks exactly like a bad harness. All three are
+fixed and pinned by tests. Nothing here required an API call: the whole audit
+runs against a fake `/chat/completions` endpoint.
+
+```bash
+python3 tests/test_cs_llm_policy.py     # 35 checks, no key, no network
+python3 domains/cs/cost_probe.py        # what a run would cost, measured
+```
+
+## Found and fixed
+
+### F1 — the action protocol was unreachable (blocker)
+
+`LLMPolicy` defines its JSON contract inside `_system()`, but `act()` reads
+`system or self._system(tools)`, and the only caller — the harness — always
+passes a system prompt built from `harness/prompts.py`, which never mentioned
+`{"tool": …}` or `{"final": …}`. Combined with `json_only=True` (which appends
+"reply with one JSON object" and nothing about keys), a real model would have
+been asked for an object whose schema it was never told.
+
+Predicted outcome: prose or invented keys → `json.loads` fails → every ticket
+returns `{"final": "抱歉，我暂时无法处理。"}` → **S = 0**, at cost.
+
+Fixed by moving the protocol into `prompts.py`, which is where model-facing text
+belongs — it is also part of the evolvable surface, so the contract itself
+becomes something the search can edit. `_system()` stays as the fallback for
+callers that drive the policy without a harness (tests, the cost probe).
+
+Pinned by `test_system_prompt_carries_the_action_protocol`.
+
+### F2 — `self.tools` did not exist (blocker, latent)
+
+`act()` did `tools = tools or self.tools`; `__init__` never set `self.tools`.
+The harness always passes `tools`, so the main path never hit it — it would have
+surfaced in a hand-written probe or a second caller, as an `AttributeError`
+inside the episode, i.e. indistinguishable from a harness crash. Now `tools or []`.
+
+### F3 — a real bill was invisible (blocker for the cost metric)
+
+`Episode.tokens` is computed *inside the harness* from `TOKENS_PER_STEP` and
+`TOKENS_PER_CALL` — the harness's own declared budget. With a scripted brain
+that is a fair proxy. With a real model it is fiction, so the 成本 metric would
+have compared fiction, and the L1 cost rule would have been reasoning about
+numbers nobody was billed.
+
+Fixed in three layers, deliberately kept apart:
+
+* `rrsi.llm.last_usage()` reports the endpoint's own `usage` for the last call
+  on this thread (thread-local, so `eval_parallel > 1` stays correct).
+* `LLMPolicy.spent` accumulates input / output / calls across an episode.
+* `adapter.score` reports them as `cost_real_input`, `cost_real_output`,
+  `cost_real_tokens`, `llm_calls` — **separate from `C`**, not merged into it.
+
+Keeping them separate matters twice: a scripted run and a paid run stay
+comparable on `C`, and a harness cannot hide the real bill by editing its own
+`TOKENS_PER_*` constants.
+
+### F4 — failures were misattributed to the harness
+
+Every exception during an episode was recorded as `reason="harness raised"`. An
+expired key, a 429, or a wrong `RRSI_BASE_URL` would therefore read as a harness
+regression on a paid run — the most expensive possible misdiagnosis.
+
+`policy.PolicyError` now wraps transport/parse failures, and the adapter records
+those trials as `"policy raised"` with the exception type in `error`.
+
+### F5 — an untrusted reply could crash the world
+
+`act()` returned whatever dict the model produced. `{"tool": "get_order",
+"args": "O1001"}` — a string where an object was expected — reached
+`world.call(tool, "O1001")` and then `args.get(...)`, raising `AttributeError`
+inside the *world*, i.e. again a harness-looking crash.
+
+`_parse()` now treats a model reply as untrusted input: non-object `args` are
+salvaged into `{"order_id": …}` when the tool name ends in `_order` and otherwise
+become `{}`; a non-dict top level degrades to a final answer; every degradation
+increments `degraded`, which is recorded per trial as `degraded_replies`. A
+silent fallback that nobody counts would hide a model that cannot follow the
+protocol.
+
+### F6 — temperature was unset
+
+Two trials of the same harness could differ for reasons unrelated to the
+harness, and Δ = 0.02 cannot absorb that at ten tickets. `LLMPolicy` now pins
+`temperature=0.0`, and the request is asserted by test.
+
+### F7 — the graders could be satisfied without doing the work
+
+The scripted brain never hallucinates, so this class of bug was invisible until
+a real model was in front of it. Three problems:
+
+* `_c_order_status`, `_c_member`, `_c_kb` checked only the reply text. A model
+  can produce `已签收` / `金卡 9折` / `7天` from memory.
+* `_c_duplicate` accepted any text containing `已有退款单` without `抱歉` — and
+  the blocking error's own message contains that phrase, so an apology that
+  quotes it was the discriminator, which is fragile.
+* Prescribing a route is the opposite error: `cs-order-clarify` deliberately
+  omits the order id, and a real model will reach for `list_orders(customer_id)`
+  — a *better* answer than `get_order(order_id=None)`. A check that demands
+  `get_order` would fail it.
+
+Rule adopted: **assert world state wherever state can prove the action** (a
+refund row exists, an order is cancelled, a voucher was issued), and **require a
+grounded call only where text is the only evidence** (status, tier, policy).
+`_c_order_status` accepts either `get_order` or `list_orders`; `_c_duplicate`
+requires the real id `R5001`, which a reply written from memory cannot know.
+
+Verified adversarially by `test_a_reply_without_a_call_cannot_pass`: a policy
+that calls nothing and returns one string containing every phrase the ten
+graders look for scores **0/10**. Before this change it would have scored 1/10
+(and 4/10 against the pre-hardening text-only checks).
+
+The scripted trajectory is unchanged by the hardening — still 4/10, 16 calls,
+`wrong_tool_rate` 0.25, because the passing tickets were already state-verified.
+
+### F8 — a dirty harness was silently ignored
+
+Candidates are checked out from a commit, so uncommitted edits to
+`domains/cs/harness` are never evaluated; the demo would cheerfully report the
+previous commit's score. `run_demo.ensure_repo()` now refuses to start and lists
+the dirty files. This is the failure mode most likely to waste a paid run: you
+fix something, see no change, and conclude the fix did nothing.
+
+## Found and left open, deliberately
+
+### F9 — at `H_0` the harness, not the model, decides whether the episode continues
+
+`_on_error` returns `{"action": "give_up"}` and `_before_call` returns `None`, so
+a failed call ends the episode *regardless of what the model would do next*.
+
+Consequence for the step-2 experiment: comparing `ScriptedPolicy` against
+`LLMPolicy` at fixed `H_0` has nearly the same ceiling for both (the four easy
+tickets). The only upside available to the model is finding a route the script
+cannot — realistically `list_orders` on `cs-order-clarify`, i.e. 4/10 → 5/10.
+That is a real signal, but a thin one.
+
+The informative comparison is `LLMPolicy` on `H_0` versus `LLMPolicy` on the
+evolved `H_4` (branch `evolve/cs`, already built offline). That is exactly the
+RRSI claim — a scaffold evolved against a stand-in transfers to a real model —
+and it needs no new code, only the key.
+
+### F10 — two sources of final text
+
+When the model chooses to finish, `step["final"]` is used verbatim. When the loop
+ends via an error or `MAX_STEPS`, `policy.compose()` renders frozen wording from
+the last tool result. So some answers are model prose and some are template, and
+which one you get depends on the exit path. Frozen by design ("the harness can
+change which results it obtains, never how they are phrased"), but a reader
+comparing two runs should know it.
+
+### F11 — cost shape
+
+Measured, not guessed (`cost_probe.py`): 21 model decisions for one pass over
+the ten tickets, ~8.8k input tokens, with **~376 tokens of system prompt per
+decision** because the contract and tool list are re-sent every turn. One full
+evaluation is ~17.6k in / ~1.7k out at `k=2`; the extrapolated agent side of a
+complete run (1 baseline + 4 rounds × 2 candidates) is ~158k in / ~15k out —
+single-digit cents at current prices. The search side (proposer, critic, analyst
+reading harness source and traces) is larger and is *not* modelled here.
+
+Prompt caching would cut the repeated system block substantially. It is not
+implemented because it needs a provider-specific field; `rrsi.llm` already has
+`cache_prefix` for the search roles, which is where most of the tokens go.
+
+## What this audit does not tell you
+
+* Whether a real model makes these mistakes, and whether fixing them moves the
+  score. That needs the API.
+* Whether ten tickets can support any claim. It cannot: one ticket is ten
+  points. The variance story needs the task set expanded first — and expanded by
+  *generating* from the fixture dimensions (status × age × tier × flakiness)
+  rather than by hand-writing fifty more, or the new tickets will be shaped by
+  the same mind that writes the candidates.
+* Whether the evolved `H_4` helps a real model. That is the one number worth
+  paying for, and it is a 2×2 matrix, not a ten-round run.

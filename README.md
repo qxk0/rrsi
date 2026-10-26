@@ -213,7 +213,14 @@ never reads a trajectory format or a benchmark directory itself.
 
 ```bash
 python3 -m pytest tests            # or: python3 tests/test_core.py
+python3 tests/test_llm_backend.py     # the backend layer against a fake endpoint
+python3 tests/test_cs_llm_policy.py   # the customer-service agent under a real model
 ```
+
+The last one exercises the paid path end to end — model decision, tool call,
+business-state update, reply, token accounting — against a fake
+`/chat/completions`, so the plumbing can be trusted before it is billed. See
+[`domains/cs/AUDIT.md`](domains/cs/AUDIT.md) for what it found.
 
 ### Offline end-to-end checks
 

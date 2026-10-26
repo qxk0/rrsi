@@ -30,8 +30,12 @@ direction *at once*, which is why none of them is folded into `S`.
 `C` is a *simulated* token count, declared by the harness itself
 (`TOKENS_PER_STEP` / `TOKENS_PER_CALL`). That is deliberate: it makes cost an
 editable surface, so a candidate that enlarges its own budget is visibly
-punished by the cost rule rather than invisibly priced in by an API bill. The
-final table from a real run:
+punished by the cost rule rather than invisibly priced in by an API bill. When
+the brain is a real model the endpoint's own usage is reported *next to* it as
+`cost_real_input` / `cost_real_output` / `llm_calls`, never merged into `C` —
+so a scripted run and a paid run stay comparable on the same axis, and a harness
+cannot hide the real bill by editing its own constants. The final table from a
+real run:
 
 ```
    t      S    cost  wrong_tool   turns  job
@@ -134,9 +138,25 @@ export RRSI_BACKEND=openai RRSI_BASE_URL=... RRSI_API_KEY=... RRSI_SEARCH_MODEL=
 python3 rrsi.py --domain cs baseline
 ```
 
-`policy.LLMPolicy` implements the same `plan` / `act` / `compose` surface via
-`rrsi.llm.generate`, so nothing in `harness/` or `adapter.py` changes. This path
-is implemented and unexercised — it costs money, so it is not in the demo.
+`policy.LLMPolicy` implements the same `act` / `compose` surface via
+`rrsi.llm.generate`, so nothing in `harness/` or `adapter.py` changes. The chain
+is verified without a key, and the cost is measured without a call:
+
+```bash
+python3 tests/test_cs_llm_policy.py    # model decision -> tool call -> state -> reply
+python3 domains/cs/cost_probe.py       # tokens per ticket, measured not guessed
+```
+
+`cost_probe.py` builds the exact prompts the paid path would send and hands the
+turn to the scripted brain instead of the network. The agent side of a full run
+is a few cents; the search roles are the larger half and are reported as call
+counts rather than tokens.
+
+Do not start a paid run expecting a particular number. Read
+[`AUDIT.md`](AUDIT.md) first: it lists the three blockers that would have made a
+paid run score 0 for reasons unrelated to the harness, the grader weakness that
+a hallucinating model would have exploited, and the one comparison actually worth
+paying for (`H_0` vs evolved `H_4`, both under `LLMPolicy`).
 
 ## How the business state is simulated
 
