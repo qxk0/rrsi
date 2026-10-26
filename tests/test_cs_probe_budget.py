@@ -424,7 +424,61 @@ def test_a_dry_run_measures_the_pipeline_for_free():
           all(h in out for h in ("S", "tool_ok", "forbid", "decide",
                                  "in_tok", "out_tok")))
     check("dry run: no guard is left installed", llm._guard is None)
-    check("dry run: it reports spending nothing", "0 calls" in out)
+    check("dry run: it reports spending nothing", "spend: none" in out, out[-160:])
+
+
+def test_the_paid_path_runs_end_to_end_against_a_local_endpoint():
+    """The paid path with the guard installed, a real HTTP client, real `usage`
+    accounting and the real report -- pointed at localhost instead of a provider.
+
+    This is the last gap between "the guard works in isolation" and "a paid run
+    is a known quantity": it proves the number in the report is the number the
+    endpoint reported, not the number the harness declared.
+    """
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("paid path: skipped (run `python3 domains/cs/run_demo.py` first)",
+              True)
+        return
+    reply = _ok(json.dumps({"final": "订单 O1001 当前状态：已签收。"}))
+    argv = ["--limit", "1", "--confirm", "--max-calls", "10",
+            "--max-tokens", "60000"]
+    # A fresh model name per invocation: trial files are keyed by the model, so a
+    # fixed name would make the *second* run of this test reuse the first run's
+    # trials and assert 0 requests. That is the resume behaviour working, but it
+    # makes the test pass or fail depending on history.
+    tag = f"localtest-{os.getpid()}-{int(time.time()) % 100000}"
+    with serving([reply] * 8) as srv:
+        with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                 RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+            code, out = _run_probe(argv)
+            check("paid path: exits 0", code == 0, f"exit={code}\n{out[-200:]}")
+            check("paid path: one ticket per arm, so two requests",
+                  len(srv.seen) == 2, str(len(srv.seen)))
+            check("paid path: no guard is left installed", llm._guard is None)
+            check("paid path: the report bills the endpoint's usage, not the "
+                  "harness's own declaration", "in 1,800 out 40" in out,
+                  out[-200:])
+            check("paid path: the cap is printed next to the spend",
+                  "cap 10 calls" in out, out[-200:])
+
+            # Same tickets, same model: nothing may be sent again, and the report
+            # has to say so rather than claim a fresh measurement.
+            code2, out2 = _run_probe(argv)
+            check("resume: a repeated run sends nothing",
+                  len(srv.seen) == 2, str(len(srv.seen)))
+            check("resume: it says the trials were reused",
+                  "2 trial(s) reused" in out2, out2[-200:])
+
+            # A different model must NOT reuse them: the trial files are keyed by
+            # the measurement, and a model is part of the measurement. Without
+            # this, a second provider would silently report the first one's
+            # numbers under its own name.
+            os.environ["RRSI_SEARCH_MODEL"] = tag + "-b"
+            code3, out3 = _run_probe(argv)
+            check("isolation: a different model measures again",
+                  len(srv.seen) == 4, str(len(srv.seen)))
+            check("isolation: and does not call it reused",
+                  "reused" not in out3, out3[-200:])
 
 
 def test_no_network_was_needed():
@@ -445,6 +499,7 @@ def main() -> int:
                test_a_spend_stop_does_not_become_a_zero_trial,
                test_the_entry_point_refuses_before_it_spends,
                test_a_dry_run_measures_the_pipeline_for_free,
+               test_the_paid_path_runs_end_to_end_against_a_local_endpoint,
                test_no_network_was_needed):
         print(f"\n{fn.__name__}")
         fn()

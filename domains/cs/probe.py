@@ -70,10 +70,8 @@ class Ledger:
     it arrives after the money is gone.
     """
 
-    def __init__(self, max_calls: int, max_tokens: int,
-                 price_in: float = 0.0, price_out: float = 0.0):
+    def __init__(self, max_calls: int, max_tokens: int):
         self.max_calls, self.max_tokens = max_calls, max_tokens
-        self.price_in, self.price_out = price_in, price_out
         self.calls = 0
         self.est = 0.0
         self.actual_in = 0
@@ -101,11 +99,6 @@ class Ledger:
         if usage:
             self.actual_in += int(usage.get("input") or 0)
             self.actual_out += int(usage.get("output") or 0)
-
-    @property
-    def usd(self) -> float:
-        return (self.actual_in * self.price_in
-                + self.actual_out * self.price_out) / 1e6
 
 
 def est_tokens(s: str) -> float:
@@ -333,12 +326,11 @@ def main() -> int:
     else:
         salt = "dry-run"
 
-    ledger = Ledger(args.max_calls, args.max_tokens,
-                    args.price_in, args.price_out)
+    ledger = Ledger(args.max_calls, args.max_tokens)
     if not args.dry_run:
         llm.set_guard(ledger.guard)
 
-    out, aborted = {}, None
+    out, aborted, reused_n = {}, None, 0
     try:
         for arm, ref in arms:
             # The job name carries the *measurement's* identity: which harness,
@@ -358,6 +350,7 @@ def main() -> int:
                     raise _Abort(f"{arm}/{tid}: {rec.get('error')}")
                 if not reused and not args.dry_run:
                     ledger.charge(rec.get("policy_tokens"))
+                reused_n += int(reused)
                 print(f"  {tid:<28} {'ok  ' if rec.get('ok') else 'fail'} "
                       f"{('reused' if reused else '')} "
                       f"{str(rec.get('reason'))[:88]}")
@@ -414,11 +407,37 @@ def main() -> int:
                   "failures moved (more decisions, fewer forbidden actions) "
                   "without changing the outcome.")
 
-    print(f"\nspend: {ledger.calls} calls, est {ledger.est:,.0f} tokens; "
-          f"actual in {ledger.actual_in:,} out {ledger.actual_out:,}")
-    if args.price_in or args.price_out:
-        print(f"       ~${ledger.usd:.4f} at ${args.price_in}/M in, "
-              f"${args.price_out}/M out")
+    # Two different numbers, kept apart on purpose. The ledger is the *cap*: it
+    # charged every call before sending it, so it bounds what this process could
+    # have spent. The trial sum is the *bill against the measurements*, which is
+    # also the right number after a resumed run -- those trials were paid for by
+    # an earlier process, and a resumed run that printed "0 calls, 0 tokens" next
+    # to a table full of tokens would be lying about which one it meant.
+    billed_in = sum(s["in"] for s in out.values())
+    billed_out = sum(s["out"] for s in out.values())
+    # Usage charged for a trial that was interrupted before it could be written:
+    # it is inside the ledger and outside the table, so it is the one number that
+    # would otherwise silently disappear from the bill.
+    orphan_in = max(0, ledger.actual_in - billed_in)
+    orphan_out = max(0, ledger.actual_out - billed_out)
+    if args.dry_run:
+        print(f"\nspend: none -- the scripted brain answered, so no request was "
+              f"made (cap {args.max_calls} calls / {args.max_tokens:,} tokens "
+              f"would apply to a paid run)")
+    else:
+        print(f"\nspend this process: {ledger.calls} calls, est {ledger.est:,.0f} "
+              f"tokens (cap {args.max_calls} calls / {args.max_tokens:,} tokens)")
+        print(f"bill across measured trials: in {billed_in:,} out {billed_out:,}"
+              + (f"  [{reused_n} trial(s) reused from an earlier run]"
+                 if reused_n else ""))
+        if orphan_in or orphan_out:
+            print(f"  plus an interrupted trial: in {orphan_in:,} out "
+                  f"{orphan_out:,}  (nothing was written for it)")
+        if args.price_in or args.price_out:
+            usd = ((billed_in + orphan_in) * args.price_in
+                   + (billed_out + orphan_out) * args.price_out) / 1e6
+            print(f"       ~${usd:.4f} at ${args.price_in}/M in, "
+                  f"${args.price_out}/M out")
     if aborted:
         print(f"\nABORTED: {aborted}\n"
               f"the table above is what was actually measured; no request was "

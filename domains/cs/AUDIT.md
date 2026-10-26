@@ -196,12 +196,20 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 39 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 51 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the
 interrupted ticket`. The unit that matters here is "how many HTTP requests left
 the process"; any weaker assertion would pass on the broken version too.
+
+The same file also runs the **paid path end to end against localhost**: a real
+HTTP client, real `usage`, the real report, `--confirm` and the guard installed.
+It bills exactly what the endpoint reported (`in 1,800 out 40` from two calls
+the fake endpoint priced at 900/20), refuses to re-send on an identical repeat
+(and says the trial was reused), and measures again when only the model name
+changes — because a trial file is keyed by harness, tickets *and* model, so a
+second provider cannot inherit the first one's numbers.
 
 ### F13 — failures were reported as the agent's own reply
 
