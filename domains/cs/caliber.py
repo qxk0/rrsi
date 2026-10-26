@@ -130,7 +130,9 @@ def main() -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--confirm", action="store_true",
                     help="required: this spends real tokens (two small calls)")
-    ap.add_argument("--max-calls", type=int, default=3)
+    ap.add_argument("--max-calls", type=int, default=2,
+                    help="hard cap on requests for this calibration. Two is the "
+                         "whole measurement; the cap is not a suggestion")
     ap.add_argument("--max-tokens", type=int, default=12_000)
     ap.add_argument("--max-tokens-per-call", type=int, default=2_000,
                     help="the ceiling per reply; the thinking needs room")
@@ -138,12 +140,19 @@ def main() -> int:
     ap.add_argument("--price-out", type=float, default=0.0, help="USD per 1M output")
     ap.add_argument("--max-usd", type=float, default=0.0)
     ap.add_argument("--spend-ledger", default=None)
+    ap.add_argument("--reset-spend", action="store_true",
+                    help="calibrate this model again today after the journal has "
+                         "already been charged for it. Says so out loud")
     args = ap.parse_args()
 
     if args.max_usd and not (args.price_in or args.price_out):
         print("refusing: --max-usd needs a price; see probe.py's note on why a "
               "dollar figure with no unit is not a cap")
         return 3
+    for name, v in (("--price-in", args.price_in), ("--price-out", args.price_out)):
+        if v < 0:
+            print(f"refusing: {name} is negative; a price is a price")
+            return 3
 
     backend = llm._backend()
     asked = llm._resolve_model(None)
@@ -151,9 +160,29 @@ def main() -> int:
     print(f"cost bound: {args.max_calls} calls, {args.max_tokens:,} est. tokens, "
           f"{args.max_tokens_per_call}/call ceiling"
           + (f", ${args.max_usd:.4f}" if args.max_usd else ""))
+    if args.max_calls < 2:
+        print("refusing: the measurement is two calls. A cap below that cannot "
+              "answer the question it was given.")
+        return 3
+    # The consent check before the configuration check: someone who has not
+    # passed --confirm has not asked to spend, and telling them to configure an
+    # endpoint first would invite them to configure it *and* keep going.
     if not args.confirm:
         print("\nrefusing to spend: pass --confirm. Two calls, a few hundred "
               f"tokens at most, no retries.")
+        return 3
+    # Configuration is checked before anything is authorised: an unconfigured
+    # backend would otherwise fail *after* the guard had already written a
+    # reservation, which looks like a spend problem when it is a setup problem.
+    try:
+        n_ep = (len(llm._vertex_projects()) if backend == "vertex"
+                else len(llm._endpoints()))
+    except Exception as e:                                   # noqa: BLE001
+        print(f"backend is not configured: {e}")
+        return 3
+    if not n_ep:
+        print("backend is not configured: no endpoint. Set RRSI_BASE_URL / "
+              "RRSI_API_KEY, or RRSI_VERTEX_PROJECTS for the vertex path.")
         return 3
 
     ledger_path = Path(args.spend_ledger or os.environ.get("RRSI_CS_SPEND_LEDGER")
@@ -173,17 +202,35 @@ def main() -> int:
 
 def _measure(args, ledger_path: Path, asked: str) -> int:
     journal = Journal(ledger_path)
-    exp = "caliber-" + time.strftime("%H%M%S")
+    # Keyed by (day, model), not by the clock. A calibration is a fact about
+    # *this model today*, and the journal's job is to notice that it has already
+    # been paid for. A per-second key would hand every re-run a fresh allowance
+    # -- the restart bug in miniature, in the one file that exists to measure
+    # cost.
+    safe = "".join(c if (c.isalnum() or c in ".-") else "_" for c in asked)
+    exp = "caliber-" + time.strftime("%Y%m%d") + "-" + safe[:40]
     ceiling = {"est_in": est_tokens(SYSTEM) + est_tokens(QUESTION),
                "est_out": float(args.max_tokens_per_call)}
     ceiling["usd"] = ((ceiling["est_in"] * args.price_in
                        + ceiling["est_out"] * args.price_out) / 1e6)
     ledger = Ledger(args.max_calls, args.max_tokens, journal=journal, exp=exp,
-                    max_usd=args.max_usd, price_in=args.price_in,
-                    price_out=args.price_out, call_ceiling=ceiling)
+                    reset=args.reset_spend, max_usd=args.max_usd,
+                    price_in=args.price_in, price_out=args.price_out,
+                    call_ceiling=ceiling)
     if ledger.blocked:
         print(f"refusing to spend: {ledger.blocked}")
         return 3
+    if ledger.calls:
+        print(f"journal: {exp} has already been charged for {ledger.calls} "
+              f"call(s) on this model today")
+        if args.reset_spend:
+            print("  ! --reset-spend: the cap now bounds this run, not the day")
+        elif ledger.calls >= args.max_calls:
+            print(f"refusing to spend: {ledger.calls}/{args.max_calls} of this "
+                  f"calibration's calls are already spent, and calibrating the "
+                  f"same model twice in one day is not a new measurement. Pass "
+                  f"--reset-spend if you mean to pay for it again.")
+            return 3
     if ledger.torn:
         print(f"! the journal ends with an unreadable line: charged "
               f"~{ceiling['est_in']:,.0f} in + {ceiling['est_out']:,.0f} out "
@@ -328,6 +375,9 @@ def _measure(args, ledger_path: Path, asked: str) -> int:
         if args.max_usd:
             print(f"   ledger: reserved ${ledger.est_usd:.6f} of ${args.max_usd:.4f} "
                   f"cap, {ledger.calls} call(s)")
+        print(f"   provider_billed_usd: unknown -- read it off the provider's "
+              f"usage page for these two requests. Neither reading above is the "
+              f"invoice, and this file will not fill the gap with arithmetic.")
     print(f"\njournal: {ledger_path} (experiment {exp}) -- these calls are part "
           f"of the spend record, not a side channel")
     return 0 if all(r["usage"] for r in rows) else 2

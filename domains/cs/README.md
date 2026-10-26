@@ -244,11 +244,12 @@ is the most expensive kind of misreport, because it looks like a fact.
 `tests/test_cs_probe_budget.py` proves the properties that could each look right
 and still spend money — nothing is sent, nothing is retried, nothing is recorded
 as a trial, no restart resets the budget, a torn journal tail is charged in tokens
-and dollars rather than skipped, a second process is refused instead of sharing the
-cap, a ledger that shrinks is a fault rather than fresh room, an uncertain
-reservation is never printed as confirmed usage, and the amount is capped in
-dollars as well as tokens — by counting HTTP requests on a fake endpoint (191
-checks, offline).
+and dollars rather than skipped, a second **process** is refused instead of sharing
+the cap, a ledger that shrinks is a fault rather than fresh room, a reservation
+written before the journal stored money is priced rather than counted as $0, an
+uncertain reservation is never printed as confirmed usage, and the amount is capped
+in dollars as well as tokens — by counting HTTP requests on a fake endpoint (230
+checks, offline; the lock tests spawn real subprocesses and kill one with SIGKILL).
 
 The ten hand-written tickets are a **smoke test of the plumbing**, not an effect
 size. If the two arms tie, the result is not "the harness is useless": the
@@ -308,7 +309,30 @@ failed. A 429 or a timeout still consumed a call, and on a timeout the provider
 may have executed it. `--max-tokens` is a heuristic estimate and is documented as
 such; the report prints how far it drifts from the provider's own count and warns
 when it undercounts. `--max-usd` is the one that matches the thing you actually
-agreed to, and it is the only cap that survives the estimator being wrong.
+agreed to, and it is the only cap that survives the estimator being wrong — with
+one exception it states rather than hides: a reservation written by a version of
+this file that had no money field carries no rate, so it is priced at **today's**
+rate and reported as repriced, because counting it as $0 would hand the cap room
+it never had.
+
+### Where this stands
+
+**No paired run against a real model has happened.** The spend journal
+`runs/cs/probe_spend.jsonl` holds one paid pilot: `cs-order-status`, both arms,
+four requests, provider-reported `in 1550 / out 235 / cache 640 / reasoning 100`.
+It is a smoke test of the plumbing and a pilot sample for the formal ten — it is
+not a result, and the report names it `[pilot]` wherever it would distort a
+comparison.
+
+`python3 domains/cs/probe.py --dry-run` runs all ten tickets offline against
+`ScriptedPolicy` and prints `H_0 → H_evo`. That number is **not** a model result:
+it measures the scaffold against a deterministic five-rule stand-in. The probe
+prints that sentence itself, at the bottom of every dry run, because the table is
+otherwise very quotable.
+
+To produce a real number, steps 1–3 above need an endpoint. Until they run, every
+money figure in this repository is an estimate and `provider_billed_usd` is
+`unknown`.
 
 ## The evolvable object
 

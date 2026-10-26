@@ -196,7 +196,7 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 191 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 230 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the
@@ -452,6 +452,48 @@ The same logic is why `--max-calls` counts *requests* rather than successes. It
 is the one cap that is exact: it does not depend on a tokenizer, a heuristic, or
 a provider's reporting, and a 429 cannot buy a retry slot because `retries=1`.
 
+### F16 — a reservation written before money existed was counted as free
+
+Found by auditing the real journal rather than the code: the four pilot reserve
+records have `est_in`, `est_out` and no `usd` at all, because they were written by
+a version of `probe.py` that had no money field. Every later reader summed
+`rec.get("usd") or 0`, so those four calls priced at **$0.00** — and a resume with
+`--max-usd` would have concluded that nothing had been spent and handed the whole
+cap to a second run.
+
+This is the one direction a budget must never fail in, and no test caught it
+because every test writes its journal with the current code. Fixed in two places
+with one rule: `snapshot` counts reservations that carry no rate (`unpriced`,
+`unpriced_in`, `unpriced_out`), and `_apply` prices them at **today's** rate into
+the cap, flagging the result as repriced. The report says the number is a floor,
+not history — a record with no rate cannot be honestly reconstructed, and
+pretending otherwise would just be a different fabrication.
+
+Measured on the real journal: 1,762 in + 2,048 out → $0.001354 at $0.28/$0.42,
+against $0.00 before. Test: `a reservation written before money existed is not
+free`, which also asserts that a record *with* a rate is never repriced.
+
+### F17 — two safety mechanisms were asserted but only tested in-process
+
+Two claims had the shape "the code says so, and the test agrees because the test
+uses the same process":
+
+* **The OS lock.** The test built two `_ProcLock` objects in one interpreter. That
+  is not the failure being prevented; the failure is two *processes*. Nor did
+  anything check the claim that `kill -9` suffers no stale-lock problem, which is
+  the entire reason this is not a lock file.
+* **The caliber journal key.** `caliber.py` keyed its spend records by
+  `HHMMSS`, so every re-run of the same command got a fresh two-call allowance —
+  the restart bug in miniature, inside the file whose job is to measure cost.
+
+Fixed by testing what is claimed: the lock tests now spawn real interpreters (one
+holds, one is refused with exit 9 and zero requests, the holder is SIGKILL'd and
+the journal must be acquirable again), and both clean and exception exits are
+checked the same way. `_lock_kind()` reports which platform branch ran, and the
+other branch is recorded as untested rather than implied. `caliber.py` keys its
+journal by `(date, model)` and refuses a same-day re-run unless `--reset-spend`
+is passed; `--max-calls` defaults to the 2 calls the measurement actually needs.
+
 ### A probe must not delete the thing it is measuring from
 
 `Run.checkout` reuses one fixed worktree path per candidate and calls
@@ -476,8 +518,11 @@ trial files and the spend journal.
   deterministic, so `k` buys no variance information.
 * Whether the evolved `H_4` helps a real model. That is the one number worth
   paying for, and it is a 2×2 matrix, not a ten-round run. `probe.py` measures
-  exactly that cell, paired, under a hard cap; it has been run to completion
-  with a scripted brain and never against a paid endpoint, so the guard is
-  proven by test rather than by surviving a real 429 storm. The first paid run
+  exactly that cell, paired, under a hard cap. It has run to completion with a
+  scripted brain, and once against a paid endpoint as a one-ticket pilot
+  (`cs-order-status`, both arms, 4 requests, `in 1550 / out 235 / cache 640 /
+  reasoning 100`). That pilot is a smoke test and a pilot sample, not a result;
+  the ten-ticket paid run has not happened, so the guard is still proven by test
+  rather than by surviving a real 429 storm. The first paid run
   should be treated as a smoke test of the *plumbing* — if both arms tie, the
   useful output is the failure traces, not the score.

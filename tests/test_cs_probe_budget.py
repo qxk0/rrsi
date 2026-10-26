@@ -37,6 +37,7 @@ import itertools
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -600,6 +601,8 @@ def test_a_dry_run_measures_the_pipeline_for_free():
                                  "in_tok", "out_tok")))
     check("dry run: no guard is left installed", llm._guard is None)
     check("dry run: it reports spending nothing", "spend: none" in out, out[-160:])
+    check("dry run: and it says the table is not a model result",
+          "NOT model results" in out and "ScriptedPolicy" in out, out[-400:])
 
 
 def test_the_paid_path_runs_end_to_end_against_a_local_endpoint():
@@ -617,7 +620,8 @@ def test_the_paid_path_runs_end_to_end_against_a_local_endpoint():
     reply = _ok(json.dumps({"final": "订单 O1001 当前状态：已签收。"}))
     tmp = Path(tempfile.mkdtemp(prefix="probe_paid_"))
     argv = ["--limit", "1", "--confirm", "--max-calls", "10",
-            "--max-tokens", "60000", "--spend-ledger", str(tmp / "s.jsonl")]
+            "--max-tokens", "60000", "--spend-ledger", str(tmp / "s.jsonl"),
+            "--price-in", "0.28", "--price-out", "0.42"]
     # A fresh model name per invocation: trial files are keyed by the model, so a
     # fixed name would make the *second* run of this test reuse the first run's
     # trials and assert 0 requests. That is the resume behaviour working, but it
@@ -637,6 +641,11 @@ def test_the_paid_path_runs_end_to_end_against_a_local_endpoint():
                       out[-200:])
                 check("paid path: the cap is printed next to the spend",
                       "cap 10 calls" in out, out[-200:])
+                # Per-ticket evidence: a paired gain alone cannot say which
+                # ticket paid for it.
+                check("paid path: cost evidence is printed per ticket",
+                      "per-ticket cost evidence" in out
+                      and "H_evo $" in out, out[-400:])
 
                 # Same tickets, same model: nothing may be sent again, and the
                 # report has to say so rather than claim a fresh measurement.
@@ -1278,8 +1287,11 @@ def test_the_report_never_calls_an_uncertain_reservation_confirmed_spend():
                 code1, out1 = _run_probe(argv)
                 check("report split: the first run settles cleanly", code1 == 0
                       and "2 confirmed" in out1, out1[-300:])
-                check("report split: with nothing uncertain, it says so plainly",
-                      "uncertain" not in out1, out1[-300:])
+                check("report split: with nothing uncertain, the row still exists "
+                      "and says zero", "uncertain : 0 call(s)" in out1,
+                      out1[-300:])
+                check("report split: and the invoice row is unknown, not guessed",
+                      "billed    : unknown" in out1, out1[-300:])
 
                 # A crash in the middle of a write: one request that may have
                 # been sent, and whose usage nobody will ever see.
@@ -1298,7 +1310,13 @@ def test_the_report_never_calls_an_uncertain_reservation_confirmed_spend():
                       bool(head) and "from an unreadable line" in head[0],
                       str(head))
                 check("report split: the confirmed totals are stated separately",
-                      "NOT confirmed spend" in out2, out2[-300:])
+                      "confirmed : 2 call(s)," in out2, out2[-500:])
+                check("report split: the uncertain row counts the torn line",
+                      "uncertain : 1 call(s)" in out2 and
+                      "an unreadable journal line" in out2, out2[-500:])
+                check("report split: the estimate row is the guard's charge, "
+                      "2,811 tokens for 2 calls at the 512 ceiling",
+                      "estimated : 2,811 est. tokens" in out2, out2[-500:])
                 check("report split: it still points at the provider's page",
                       "provider's own usage page" in out2, out2[-300:])
 
@@ -1422,6 +1440,269 @@ def test_two_processes_do_not_each_get_the_whole_budget():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# A separate interpreter, because "one process at a time" is a claim about
+# processes and an in-process test cannot see the difference. Modes: `hold`
+# keeps the lock until it is killed, `try` reports and exits, `raise` exits
+# non-zero while holding, `exit` releases and exits 0.
+_LOCK_DRIVER = r'''
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import probe
+mode, path = sys.argv[2], sys.argv[3]
+lock = probe._ProcLock(Path(path))
+if not lock.acquire():
+    print("BUSY", flush=True)
+    raise SystemExit(9)
+print("ACQUIRED", flush=True)
+if mode == "hold":
+    time.sleep(120)
+if mode == "raise":
+    raise SystemExit(7)
+lock.release()
+'''
+
+
+def test_the_lock_survives_a_forced_kill_and_a_crash():
+    """An OS lock, verified the only way that counts: from another process.
+
+    Three questions an in-process test cannot answer, and the answers are why
+    this is not a lock *file*: is a second process actually refused (not just a
+    second handle); does a clean exit release it; and does `kill -9` release it,
+    or does it wedge the next run forever?
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_lock_"))
+    try:
+        jp = tmp / "s.jsonl"
+        drv = tmp / "driver.py"
+        drv.write_text(_LOCK_DRIVER, encoding="utf-8")
+        base = [sys.executable, str(drv), str(ROOT / "domains" / "cs")]
+
+        child = subprocess.Popen(base + ["hold", str(jp)],
+                                 stdout=subprocess.PIPE, text=True)
+        try:
+            line = child.stdout.readline().strip()
+            check("lock: a real child process takes the journal",
+                  line == "ACQUIRED", repr(line))
+
+            second = subprocess.run(base + ["try", str(jp)],
+                                    capture_output=True, text=True, timeout=120)
+            check("lock: a second process is refused while the first lives",
+                  "BUSY" in second.stdout, (second.stdout or "") +
+                  (second.stderr or "")[-200:])
+            check("lock: and it exits non-zero rather than proceeding",
+                  second.returncode == 9, str(second.returncode))
+            check("lock: this process is refused too",
+                  probe._ProcLock(jp).acquire() is False)
+
+            # SIGKILL / TerminateProcess: no cleanup code runs. The kernel has
+            # to drop the lock, or the journal is wedged for good.
+            child.kill()
+            child.wait(timeout=120)
+            got = None
+            for _ in range(200):
+                cand = probe._ProcLock(jp)
+                if cand.acquire():
+                    got = cand
+                    break
+                time.sleep(0.05)
+            check("lock: a forced kill releases it -- no stale file to clean up",
+                  got is not None, "still locked 10s after kill")
+            if got:
+                got.release()
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=120)
+
+        for mode, want in (("exit", 0), ("raise", 7)):
+            r = subprocess.run(base + [mode, str(jp)], capture_output=True,
+                               text=True, timeout=120)
+            check(f"lock: a {mode} path releases it (exit {want})",
+                  r.returncode == want, f"{r.returncode} {(r.stderr or '')[-160:]}")
+            nxt = probe._ProcLock(jp)
+            check(f"lock: the journal is usable again after `{mode}`",
+                  nxt.acquire(), "still locked")
+            nxt.release()
+
+        # Which branch actually ran here, so the other one is not silently
+        # untested: the Unix path is skipped on Windows by absence, not by
+        # assertion, and the report below says so.
+        if os.name == "nt":
+            check("lock: the Windows branch is the one under test "
+                  "(msvcrt.locking; the fcntl branch is not importable here)",
+                  probe._lock_kind() == "msvcrt", probe._lock_kind())
+            check("lock: and fcntl is genuinely unavailable, so nothing about "
+                  "it is being claimed", _importable("fcntl") is False,
+                  "fcntl imported on Windows")
+        else:
+            check("lock: the Unix branch is the one under test (fcntl.flock)",
+                  probe._lock_kind() == "flock", probe._lock_kind())
+            check("lock: and msvcrt is unavailable here, so nothing about it is "
+                  "being claimed", _importable("msvcrt") is False,
+                  "msvcrt imported off Windows")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_second_probe_sends_nothing_when_the_journal_is_held():
+    """The claim in the words it is written in: a second probe cannot *request*.
+
+    The lock unit tests show the primitive works; this shows the thing being
+    protected. A real `probe.py` process, pointed at a real (fake) endpoint, with
+    the journal already held: it must exit 3 and the endpoint must see **zero**
+    requests. Anything else means "hard limit" was a hard limit per process.
+    """
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("lock: held-journal probe skipped (run run_demo.py first)", True)
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="probe_held_"))
+    try:
+        jp = tmp / "s.jsonl"
+        reply = _ok(json.dumps({"final": "订单 O1001 当前状态：已签收。"}))
+        hold = probe._ProcLock(jp)
+        check("lock: this process takes the journal first", hold.acquire())
+        try:
+            with serving([reply] * 6) as srv:
+                with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                         RRSI_API_KEY="x",
+                         RRSI_SEARCH_MODEL=f"held-{os.getpid()}"):
+                    r = subprocess.run(
+                        [sys.executable, str(ROOT / "domains" / "cs" / "probe.py"),
+                         "--limit", "1", "--confirm", "--max-calls", "4",
+                         "--max-tokens", "40000", "--spend-ledger", str(jp)],
+                        capture_output=True, text=True, timeout=300)
+            check("lock: a second probe exits 3", r.returncode == 3,
+                  f"{r.returncode} {(r.stdout or '')[-160:]}")
+            check("lock: and blames the lock rather than the budget",
+                  "another probe holds" in (r.stdout or ""),
+                  (r.stdout or "")[-200:])
+            check("lock: the endpoint saw no request at all", len(srv.seen) == 0,
+                  f"{len(srv.seen)} request(s) left the second probe")
+        finally:
+            hold.release()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _importable(name: str) -> bool:
+    try:
+        __import__(name)
+        return True
+    except ImportError:
+        return False
+
+
+def test_a_reservation_written_before_money_existed_is_not_free():
+    """A journal from before `--max-usd` existed has no dollar figure per call.
+
+    Summing those as $0 is the one error direction a money cap must never fail
+    in: the cap would silently gain room for every call an earlier version made.
+    They cannot be repriced *honestly* either -- the record has no rate -- so the
+    ledger prices them at today's rate, counts them into the cap, and says out
+    loud that it did, because that figure is not history.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_unpriced_"))
+    try:
+        jp = tmp / "s.jsonl"
+        j = probe.Journal(jp)
+        # Exactly the shape the pre-money journal wrote: est_in/est_out, no usd.
+        j.append({"ev": "reserve", "exp": "e", "req": "old1", "calls": 1,
+                  "est_in": 1000.0, "est_out": 512.0})
+        snap = probe.Journal(jp).snapshot("e")
+        t = snap["totals"]
+        check("unpriced: the snapshot counts the record", t["unpriced"] == 1,
+              str(t["unpriced"]))
+        check("unpriced: with its tokens kept, so it can be priced later",
+              abs(t["unpriced_in"] - 1000.0) < 1e-9
+              and abs(t["unpriced_out"] - 512.0) < 1e-9,
+              f"{t['unpriced_in']}/{t['unpriced_out']}")
+
+        led = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e",
+                           max_usd=0.001, price_in=1.0, price_out=1.0)
+        check("unpriced: the ledger prices it instead of counting zero",
+              abs(led.repriced_usd - 0.001512) < 1e-12,
+              f"${led.repriced_usd:.6f}")
+        check("unpriced: and the money cap sees it as spent",
+              abs(led.est_usd - 0.001512) < 1e-12, f"${led.est_usd:.6f}")
+        try:
+            led.guard({"system": "", "prompt": "", "max_tokens": 512})
+            refused = ""
+        except llm.BudgetExceeded as e:
+            refused = str(e)
+        check("unpriced: so a $0.001 cap is already exhausted, not fresh",
+              "money limit" in refused, refused[:100])
+
+        # A record that *does* carry a rate is history and must not be repriced:
+        # a later price change may not move it.
+        j2 = probe.Journal(tmp / "t.jsonl")
+        j2.append({"ev": "reserve", "exp": "e", "req": "new1", "calls": 1,
+                   "est_in": 1000.0, "est_out": 0.0, "usd": 0.002})
+        led2 = probe.Ledger(10, 10 ** 9, journal=probe.Journal(tmp / "t.jsonl"),
+                            exp="e", max_usd=10.0, price_in=9.0, price_out=9.0)
+        check("unpriced: a priced record is not repriced, whatever the rate is "
+              "now", abs(led2.est_usd - 0.002) < 1e-12
+              and led2.unpriced == 0, f"${led2.est_usd:.6f}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_torn_tail_that_appears_mid_run_is_sealed_once():
+    """The startup case is not the only one: a tail can tear during a run.
+
+    Every append here is fsynced under the OS lock, so a torn line appearing
+    mid-run was written by something else. Charging it is the conservative
+    direction; charging it again on every subsequent request would not be, so
+    the seal has to happen there too -- once, on the record.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_midtorn_"))
+    try:
+        jp = tmp / "s.jsonl"
+        ceil = {"est_in": 50.0, "est_out": 512.0, "usd": 0.0}
+        led = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e",
+                           call_ceiling=ceil)
+        led.guard({"system": "", "prompt": "", "max_tokens": 512})
+        check("mid-torn: one reservation so far", led.calls == 1, str(led.calls))
+
+        with jp.open("a", encoding="utf-8") as f:
+            f.write('{"ev": "reserve", "exp": "e", "req": "zz", "cal')
+
+        led.guard({"system": "", "prompt": "", "max_tokens": 512})
+        check("mid-torn: the tail is charged on the very next request",
+              led.calls == 3, str(led.calls))
+        snap = probe.Journal(jp).snapshot("e")
+        check("mid-torn: and it is sealed, so the state is not left torn",
+              snap["state"] == "ok", snap["state"])
+        check("mid-torn: the charge is one call, counted as uncertain",
+              snap["totals"]["calls"] == 3
+              and snap["totals"]["uncertain"] == 1,
+              f"{snap['totals']['calls']}/{snap['totals']['uncertain']}")
+        # The torn line is still there and is still unparseable; only the seal
+        # and the reserves are records.
+        seals = []
+        for ln in jp.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("ev") == "seal":
+                seals.append(rec)
+        check("mid-torn: exactly one seal was written", len(seals) == 1,
+              str(len(seals)))
+        check("mid-torn: and it says how the bound was derived",
+              bool(seals) and "conservative cost" in (seals[0].get("note") or ""),
+              (seals[0].get("note") if seals else "")[:120])
+
+        led.guard({"system": "", "prompt": "", "max_tokens": 512})
+        snap2 = probe.Journal(jp).snapshot("e")
+        check("mid-torn: a later request does not charge it again",
+              snap2["totals"]["calls"] == 4
+              and snap2["totals"]["uncertain"] == 1,
+              f"{snap2['totals']['calls']}/{snap2['totals']['uncertain']}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_refresh_treats_a_shrinking_journal_as_a_fault():
     """Disk is the fact, so disk may not be *smaller* than what we wrote.
 
@@ -1529,6 +1810,22 @@ def test_the_caliber_probe_spends_two_calls_and_names_the_verdict():
               (tmp / "s.jsonl").exists()
               and '"caliber-' in (tmp / "s.jsonl").read_text(encoding="utf-8"),
               "journal")
+
+        # The same model, the same day: this is not a new measurement, it is a
+        # second bill for the first one. The journal is keyed by (day, model)
+        # precisely so that a re-run notices, instead of handing out a fresh
+        # two-call allowance every time the command is typed.
+        with serving([reply] * 6) as srv2:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv2),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+                code2, out2 = _run_caliber(["--confirm", "--spend-ledger",
+                                            str(tmp / "s.jsonl")])
+        check("caliber: a second run the same day is refused", code2 == 3,
+              f"exit={code2}\n{out2[-300:]}")
+        check("caliber: and it says the calls are already spent, not that the "
+              "model is broken", "already spent" in out2, out2[-300:])
+        check("caliber: nothing was sent on the refused run",
+              len(srv2.seen) == 0, str(len(srv2.seen)))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1539,6 +1836,18 @@ def test_the_caliber_probe_refuses_without_confirm():
     check("caliber: no --confirm, no spend", code == 3, f"exit={code}")
     check("caliber: it says so", "refusing to spend" in out, out[:90].strip())
     check("caliber: nothing was installed on the llm module", llm._guard is None)
+
+    # --confirm, but no endpoint. This must be a refusal with a reason, not a
+    # traceback from inside the first request: an unconfigured backend failing
+    # after the guard has written a reservation looks like a spend problem.
+    with env():
+        code, out = _run_caliber(["--confirm"])
+    check("caliber: a confirmed run with no backend exits 3", code == 3,
+          f"exit={code}")
+    check("caliber: and names the missing configuration",
+          "backend is not configured" in out, out[-160:].strip())
+    check("caliber: without installing a guard or writing a journal",
+          llm._guard is None)
 
 
 def test_no_network_was_needed():
@@ -1581,6 +1890,10 @@ def main() -> int:
                test_the_report_never_calls_an_uncertain_reservation_confirmed_spend,
                test_the_journal_detects_edits_duplicates_and_dangling_settlements,
                test_two_processes_do_not_each_get_the_whole_budget,
+               test_the_lock_survives_a_forced_kill_and_a_crash,
+               test_a_second_probe_sends_nothing_when_the_journal_is_held,
+               test_a_reservation_written_before_money_existed_is_not_free,
+               test_a_torn_tail_that_appears_mid_run_is_sealed_once,
                test_refresh_treats_a_shrinking_journal_as_a_fault,
                test_provider_billed_is_unknown_until_supplied,
                test_the_caliber_probe_spends_two_calls_and_names_the_verdict,

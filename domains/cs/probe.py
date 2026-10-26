@@ -193,6 +193,7 @@ class Journal:
         total = {"calls": 0, "est_in": 0.0, "est_out": 0.0, "usd": 0.0,
                  "in": 0, "out": 0, "cached": 0, "reasoning": 0,
                  "reserved_calls": 0, "settled_calls": 0, "uncertain": 0,
+                 "unpriced": 0, "unpriced_in": 0.0, "unpriced_out": 0.0,
                  "bad": 0, "torn": 0, "legacy": 0}
         snap = {"totals": total, "state": "ok", "problems": [],
                 "tampered_at": None}
@@ -248,6 +249,16 @@ class Journal:
             ev = rec.get("ev")
             if ev in ("reserve", "seal", UNCERTAIN):
                 total["reserved_calls"] += int(rec.get("calls") or 1)
+                if "usd" not in rec:
+                    # A reservation authorised before this journal had a money
+                    # field at all. Summing it as $0 would be the one direction a
+                    # money cap must never fail in: silently gaining room. The
+                    # tokens are still recorded, so the caller can price them --
+                    # and must say that it did, because that figure is today's
+                    # rate applied to yesterday's request, not history.
+                    total["unpriced"] += 1
+                    total["unpriced_in"] += float(rec.get("est_in") or 0)
+                    total["unpriced_out"] += float(rec.get("est_out") or 0)
                 if ev != "seal":
                     biggest["est_in"] = max(biggest["est_in"],
                                             float(rec.get("est_in") or 0))
@@ -360,6 +371,37 @@ class Journal:
         return asked, served
 
 
+def _lock_kind() -> str:
+    """Which exclusive-lock primitive this interpreter will use.
+
+    Named rather than inlined because a test that says "the lock works" on one
+    platform is a test that has covered half the code paths, and the half it did
+    not run should be reported as untested instead of implied.
+    """
+    return "msvcrt" if os.name == "nt" else "flock"
+
+
+def _lock_acquire(fd: int) -> None:
+    """Take a non-blocking exclusive lock on byte 0. Raises OSError if held."""
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _lock_release(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 class _ProcLock:
     """One probe process per journal, enforced by the operating system.
 
@@ -386,13 +428,7 @@ class _ProcLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR)
         try:
-            if os.name == "nt":
-                import msvcrt
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_acquire(fd)
         except OSError:
             os.close(fd)
             return False
@@ -401,17 +437,24 @@ class _ProcLock:
         self.fd = fd
         return True
 
+    def holder(self) -> str:
+        """The pid the holder wrote, or "" if it cannot be read.
+
+        Cosmetic only -- the decision is the lock, never this string. On Windows
+        an `msvcrt` lock is enforced against other handles even inside the same
+        process, so reading the locked byte can fail; that is why an empty
+        answer is ordinary rather than an error.
+        """
+        try:
+            return self.path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
     def release(self) -> None:
         if self.fd is None:
             return
         try:
-            if os.name == "nt":
-                import msvcrt
-                os.lseek(self.fd, 0, os.SEEK_SET)
-                msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
+            _lock_release(self.fd)
         except OSError:
             pass
         finally:
@@ -466,6 +509,12 @@ class Ledger:
         self.settled_calls = 0
         self.uncertain = 0
         self.torn = 0
+        # Reservations recorded before this journal stored a `usd` field. They
+        # are not free, so they are priced at *today's* rate into `est_usd` and
+        # reported as repriced -- the alternative, treating them as $0, is the
+        # one error direction a money cap must never fail in.
+        self.unpriced = 0
+        self.repriced_usd = 0.0
         self.asked: list[str] = []
         self.served: list[str] = []
         self.stopped: str | None = None
@@ -502,22 +551,41 @@ class Ledger:
                     self.asked, self.served = journal.models(exp)
                 # Seal a torn tail once, so the next reader sums a record
                 # instead of re-deriving a guess -- and cannot charge it twice.
-                if snap.get("charged"):
-                    journal.seal_torn(
-                        exp, snap["charged"],
-                        "conservative cost of the unreadable line before it"
-                        + ("" if call_ceiling else
-                           "; bound is the largest reservation in this "
-                           "experiment, i.e. empirical, not provable"))
+                self._seal_if_torn(snap)
 
     # -- state ------------------------------------------------------------
+    def _seal_if_torn(self, snap: dict) -> None:
+        """Put the cost of an unreadable tail on the record, once.
+
+        Called both at startup and from `refresh()`: a torn line that appears
+        *during* a run means the file was written by something other than this
+        process (every append here is fsynced under the OS lock), which is worth
+        stating on the record for the same reason as the startup case. Sealing
+        is idempotent in effect -- the next snapshot sees the seal, skips the
+        unsealed-tail charge, and sums the seal's numbers instead.
+        """
+        if not (self.journal and self.exp and snap.get("charged")):
+            return
+        self.journal.seal_torn(
+            self.exp, snap["charged"],
+            "conservative cost of the unreadable line before it"
+            + ("" if self.ceiling else
+               "; bound is the largest reservation in this experiment, i.e. "
+               "empirical, not provable"))
+
     def _apply(self, t: dict) -> None:
         """Assign from the journal. Never a `max()`: a cache that can beat disk
         is a cache that can hide a deleted record."""
         self.calls = int(t.get("calls") or 0)
         self.est_in = float(t.get("est_in") or 0)
         self.est_out = float(t.get("est_out") or 0)
-        self.est_usd = float(t.get("usd") or 0)
+        self.unpriced = int(t.get("unpriced") or 0)
+        # Priced here, at the *current* rate, because the record does not carry
+        # one. It is a floor for the cap, never a claim about the bill.
+        self.repriced_usd = (self.price(float(t.get("unpriced_in") or 0),
+                                        float(t.get("unpriced_out") or 0))
+                             if self.unpriced else 0.0)
+        self.est_usd = float(t.get("usd") or 0) + self.repriced_usd
         self.actual_in = int(t.get("in") or 0)
         self.actual_out = int(t.get("out") or 0)
         self.cached = int(t.get("cached") or 0)
@@ -560,6 +628,11 @@ class Ledger:
             raise LedgerCorrupt(self.blocked)
         self.state = snap["state"]
         self._apply(t)
+        # A tail that became unreadable *during* this run: same treatment as at
+        # startup, and for the same reason. Charging it is conservative; leaving
+        # it unsealed would let every later refresh re-derive it from a bound
+        # that can change as the run's own peak prompt grows.
+        self._seal_if_torn(snap)
 
     @property
     def unsettled(self) -> int:
@@ -899,7 +972,9 @@ def main() -> int:
         return _run(args)
     lock = _ProcLock(_ledger_path(args))
     if not lock.acquire():
-        print(f"refusing to start: another probe holds {lock.path}. Two "
+        who = lock.holder()
+        print(f"refusing to start: another probe holds {lock.path}"
+              + (f" (pid {who})" if who else "") + ". Two "
               f"processes would each read the same spent total and each "
               f"conclude the whole cap is theirs -- the caps here are correct "
               f"for one process at a time, not for sharing. Wait for it to "
@@ -1088,12 +1163,19 @@ def _run(args) -> int:
             print(f"\nresuming experiment {exp}: an earlier process spent "
                   f"{ledger.restored['calls']} calls, est "
                   f"{ledger.restored['est']:,.0f} tokens "
-                  + (f"/ ${ledger.restored['usd']:.4f} "
+                  + (f"/ {usd(ledger.est_usd)} "
                      if args.max_usd else "")
                   + f"(provider: in {ledger.restored['in']:,} out "
                   f"{ledger.restored['out']:,}). The cap covers the whole "
                   f"experiment, so only "
                   f"{max(0, args.max_calls - ledger.calls)} calls remain.")
+            if ledger.unpriced and args.max_usd:
+                print(f"  ! {ledger.unpriced} of those reservation(s) were "
+                      f"written before the journal stored a dollar figure. They "
+                      f"are charged to the cap at TODAY'S rate "
+                      f"({usd(ledger.repriced_usd)}), which is a floor, not a "
+                      f"record of what they cost: no rate was ever written down "
+                      f"for them.")
         if (ledger.calls >= args.max_calls or ledger.est >= args.max_tokens
                 or (args.max_usd and ledger.est_usd >= args.max_usd)):
             print(f"\nrefusing to start: this experiment has already used its "
@@ -1229,6 +1311,27 @@ def _run(args) -> int:
                   f"H_evo={'ok' if y.get('ok') else '--'}  {mark}{tag}")
 
         if paired:
+            # Per-ticket evidence, not just per-arm totals. A paired gain of
+            # +0.1 can hide one ticket that cost 40 calls; the operator's next
+            # decision depends on which. Costs here are settled usage x the
+            # configured prices, i.e. the *estimate*, and the header says so.
+            if args.price_in or args.price_out:
+                print("\nper-ticket cost evidence (that trial's own reported "
+                      "usage x configured prices; an estimate, not the bill):")
+                print(f"  {'ticket':<28}{'H_0 calls':>10}{'in':>7}{'out':>7}"
+                      f"{'H_0 $':>10}{'H_evo calls':>13}{'H_evo $':>10}")
+                for tid, x, y in paired:
+                    def _line(rec):
+                        pt = rec.get("policy_tokens") or {}
+                        i, o = int(pt.get("input") or 0), int(pt.get("output") or 0)
+                        c = int(pt.get("calls") or 0)
+                        return c, i, o, (i * args.price_in
+                                         + o * args.price_out) / 1e6
+                    c0, i0, o0, d0 = _line(x)
+                    c1, _i1, _o1, d1 = _line(y)
+                    print(f"  {tid:<28}{c0:>10}{i0:>7,}{o0:>7,}{usd(d0):>10}"
+                          f"{c1:>13}{usd(d1):>10}")
+
             s0 = sum(1 for _, x, _ in paired if x.get("ok")) / len(paired)
             s1 = sum(1 for _, _, y in paired if y.get("ok")) / len(paired)
             gain = s1 - s0
@@ -1274,6 +1377,15 @@ def _run(args) -> int:
         print(f"\nspend: none -- the scripted brain answered, so no request was "
               f"made (cap {args.max_calls} calls / {args.max_tokens:,} tokens "
               f"would apply to a paid run)")
+        # The table above is easy to quote out of context, and quoting it as a
+        # model result would be the most expensive misreading available here:
+        # it is the harness measured against a fixed five-rule stand-in.
+        print("  these are NOT model results. `H_0 -> H_evo` above measures the "
+              "scaffold against ScriptedPolicy -- a deterministic stand-in that "
+              "recognises an intent and emits a fixed plan. It shows the "
+              "pipeline works and what the interface can recover; it says "
+              "nothing about a frontier model, and it must never be reported "
+              "beside one as if the two were the same measurement.")
     else:
         print(f"\nbudget scope: experiment {exp}, cap {args.max_calls} calls / "
               f"{args.max_tokens:,} est. tokens"
@@ -1298,18 +1410,41 @@ def _run(args) -> int:
                   + (f" -- {'; '.join(ledger.problems[:2])}"
                      + (" ..." if len(ledger.problems) > 2 else "")
                      if ledger.problems else ""))
+        # The four claims, on four named lines. They come from different inputs
+        # and only one of them can ever be an invoice, so a report that prints a
+        # single "cost" is answering a question nobody asked -- and the one
+        # claim that is not merely imprecise is an uncertain reservation
+        # presented as usage.
+        priced = bool(args.price_in or args.price_out)
+        print(f"  confirmed : {confirmed} call(s), in {ledger.actual_in:,} out "
+              f"{ledger.actual_out:,} -- usage the endpoint reported and a trial "
+              f"recorded")
+        print(f"  uncertain : {ledger.uncertain} call(s) "
+              + ("charged at a worst-case bound"
+                 + (f", {ledger.torn} of them an unreadable journal line"
+                    if ledger.torn else "")
+                 + "; their usage was never recorded, so they are inside the cap "
+                   "and outside the measurements"
+                 if ledger.uncertain else
+                 "-- every call here has a reported usage"))
+        print(f"  estimated : {ledger.est:,.0f} est. tokens"
+              + (f", {usd(ledger.est_usd)} reserved -- the cap's unit, not a "
+                 f"forecast" if priced else "")
+              + (f"; {usd(ledger.repriced_usd)} of that is {ledger.unpriced} "
+                 f"reservation(s) written before the journal stored money, "
+                 f"priced at today's rate (a floor, not history)"
+                 if ledger.unpriced and priced else ""))
+        print("  billed    : " + (f"{usd(args.billed_usd)} supplied with "
+                                  f"--billed-usd" if args.billed_usd else
+                                  "unknown -- nothing above is the invoice; read "
+                                  "the provider's usage page and pass it as "
+                                  "--billed-usd"))
         if ledger.uncertain:
-            # Charged to the cap, never presented as usage. The two numbers are
-            # kept apart on purpose: a reservation is what the guard set aside,
-            # a settlement is what the provider reported, and a report that adds
-            # them into one "tokens used" is the bug this whole journal exists to
-            # make impossible.
-            print(f"    those {ledger.uncertain} call(s) are charged at a "
-                  f"worst-case bound and are NOT confirmed spend: the usage was "
-                  f"never recorded, so the confirmed total is {confirmed} calls "
-                  f"/ in {ledger.actual_in:,} out {ledger.actual_out:,}, and the "
-                  f"real cost sits at or below `est`. Reconcile against the "
-                  f"provider's own usage page before quoting either.")
+            # The warning that has to survive being copied without its context.
+            print("    reconcile against the provider's request log before "
+                  "quoting any per-ticket average: a client-side timeout is not "
+                  "a server-side cancellation, and a lost usage line is not a "
+                  "free call.")
         if ledger.restored["calls"]:
             print(f"    of which before this process: {ledger.restored['calls']} "
                   f"calls, est {ledger.restored['est']:,.0f} "
@@ -1342,10 +1477,12 @@ def _run(args) -> int:
                   "trusting any per-ticket average")
         if ledger.torn:
             print(f"  {ledger.torn} unreadable line(s) at the END of the spend "
-                  f"journal: counted as reservation(s) of unknown size. The call "
-                  f"cap tightens by one each; their tokens cannot be recovered, "
-                  f"so the token total is a floor rather than a fit. A crash "
-                  f"during a write is the usual cause.")
+                  f"journal: each is charged as one call at the stated bound "
+                  f"(the largest request this experiment could send) and sealed, "
+                  f"so the number above is conservative for those lines rather "
+                  f"than measured. A crash during a write is the usual cause; a "
+                  f"line in the MIDDLE of the file would be `corrupt` and would "
+                  f"refuse to start instead.")
 
         # The provider's number, not ours. Two things it can tell us that the
         # guard cannot: whether the input estimator is optimistic (which would
