@@ -1,0 +1,372 @@
+# Copyright 2026 The rrsi Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Model backend for the three search roles (proposer, analyst, critic).
+
+Two interchangeable backends, chosen by `RRSI_BACKEND` or auto-detected:
+
+  vertex   Claude on Vertex AI through AnthropicVertex -- the paper's setting.
+           Needs `gcloud auth application-default login` and
+           RRSI_VERTEX_PROJECTS. Model ids are Vertex ids ("claude-opus-4-8").
+  openai   ANY OpenAI-compatible POST /chat/completions endpoint: OpenAI,
+           DeepSeek, Qwen/DashScope, GLM, Kimi, SiliconFlow, one-api / new-api
+           gateways, Ollama, vLLM, LM Studio. Implemented on urllib, so the
+           search core stays stdlib-only. Model ids are the provider's.
+
+Whichever backend is active, it drives ONLY the search roles. The frozen agent
+being evolved is configured elsewhere (domains/<name>/rrsi.json:policy_model
+for the coding instance, ORCHESTRATOR_MODEL for the archipelago instances) and
+runs through harbor / LiteLLM, untouched by this module.
+
+Environment
+  RRSI_BACKEND          vertex | openai          (default: auto-detect)
+  RRSI_SEARCH_MODEL     overrides the per-role model for EVERY role; this is
+                        how you point a whole run at a non-Vertex model
+                        without editing domains/<name>/rrsi.json
+  RRSI_BASE_URL(S)      openai: base url; the plural form is comma-separated
+                        and is rotated over on failure (rate limits)
+  RRSI_API_KEY(S)       openai: key; plural form is index-matched to the urls
+                        ("EMPTY" is sent when omitted, so Ollama/vLLM work)
+  RRSI_VERTEX_PROJECTS  vertex: comma-separated GCP projects, round-robin
+  RRSI_VERTEX_REGION    vertex: region (default "global")
+  RRSI_MAX_TOKENS       default 20000
+  RRSI_TOKEN_FIELD      openai: max_tokens (default) or max_completion_tokens,
+                        which OpenAI's o-series and gpt-5 require
+  RRSI_TEMPERATURE      unset -> field omitted, provider default applies
+  RRSI_TIMEOUT          request timeout in seconds, default 600
+  RRSI_RESPONSE_FORMAT  "json" -> also send response_format={"type":
+                        "json_object"} when json_only. Far more parseable JSON
+                        on providers that support it; off by default because
+                        some gateways and reasoning models reject the field.
+  RRSI_RETRY_BACKOFF    multiplier on the retry sleep, default 1.0 (0 = spin)
+
+Model id precedence: RRSI_SEARCH_MODEL, then the `model` argument (the role's
+configured model), then the module default. Upstream computed `model or MODEL`
+with MODEL read from the environment at import time; every call site passes a
+non-None config value, so that env var could never take effect. Reading it
+lazily and letting it win is what makes a backend swap possible without
+touching three rrsi.json files.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_MODEL = "claude-opus-4-8"
+MAX_TOKENS = 20_000
+_JSON_SUFFIX = ("\n\nOutput ONLY a single valid JSON object. No prose before or "
+                "after, no markdown fences.")
+
+_clients: dict = {}
+_clients_lock = threading.Lock()
+_rr = itertools.count()
+
+_VERTEX_ALIASES = {"vertex", "vertex_ai", "anthropic_vertex"}
+_OPENAI_ALIASES = {"openai", "compat", "openai_compatible", "litellm"}
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _csv(name: str) -> list[str]:
+    return [x.strip() for x in _env(name).split(",") if x.strip()]
+
+
+def _backoff() -> float:
+    try:
+        return float(_env("RRSI_RETRY_BACKOFF") or 1.0)
+    except ValueError:
+        return 1.0
+
+
+def _backend() -> str:
+    b = _env("RRSI_BACKEND").lower()
+    if b in _VERTEX_ALIASES:
+        return "vertex"
+    if b in _OPENAI_ALIASES:
+        return "openai"
+    if b:
+        raise SystemExit(f"unknown RRSI_BACKEND {b!r}: use 'vertex' or 'openai'")
+    # auto-detect: an explicit endpoint/key means the caller wants openai, but
+    # an explicit Vertex project list wins so existing setups keep working.
+    if _csv("RRSI_VERTEX_PROJECTS"):
+        return "vertex"
+    if _csv("RRSI_BASE_URLS") or _env("RRSI_BASE_URL"):
+        return "openai"
+    return "vertex"
+
+
+def _vertex_projects() -> list[dict]:
+    region = _env("RRSI_VERTEX_REGION") or "global"
+    return [{"project_id": p, "region": region} for p in _csv("RRSI_VERTEX_PROJECTS")]
+
+
+def _endpoints() -> list[tuple[str, str]]:
+    """[(base_url, api_key)] of the openai backend, in rotation order."""
+    urls = _csv("RRSI_BASE_URLS") or _csv("RRSI_BASE_URL")
+    keys = _csv("RRSI_API_KEYS") or _csv("RRSI_API_KEY")
+    if not urls:
+        raise RuntimeError(
+            "openai backend: set RRSI_BASE_URL (e.g. https://api.deepseek.com/v1) "
+            "and RRSI_API_KEY; use the plural RRSI_BASE_URLS / RRSI_API_KEYS to "
+            "rotate over several endpoints or keys")
+    if not keys:
+        keys = ["EMPTY"]
+    if len(keys) == 1:
+        keys = keys * len(urls)
+    if len(urls) != len(keys):
+        raise RuntimeError(f"openai backend: {len(urls)} base urls but {len(keys)} "
+                           f"api keys (the lists are index-matched)")
+    return list(zip(urls, keys))
+
+
+def _chat_url(base: str) -> str:
+    b = base.rstrip("/")
+    if b.endswith("/chat/completions"):
+        return b
+    if b.endswith("/v1") or b.endswith("/openai"):
+        return b + "/chat/completions"
+    return b + "/v1/chat/completions"
+
+
+def _resolve_model(model: str | None) -> str:
+    return _env("RRSI_SEARCH_MODEL") or (model or "").strip() or DEFAULT_MODEL
+
+
+def _temperature(temperature: float | None) -> float | None:
+    if temperature is not None:
+        return temperature
+    raw = _env("RRSI_TEMPERATURE")
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        raise SystemExit(f"RRSI_TEMPERATURE must be a number, got {raw!r}")
+
+
+def extract_json(text: str) -> str:
+    t = text.strip()
+    m = re.search(r"```(?:json)?\s*(.*?)```", t, re.S)
+    if m:
+        t = m.group(1).strip()
+    if not t.startswith("{") and not t.startswith("["):
+        start = min([i for i in (t.find("{"), t.find("[")) if i != -1], default=-1)
+        if start != -1:
+            t = t[start:]
+    if t and t[0] == "{" and not t.endswith("}"):
+        end = t.rfind("}")
+        if end != -1:
+            t = t[:end + 1]
+    if t and t[0] == "[" and not t.endswith("]"):
+        end = t.rfind("]")
+        if end != -1:
+            t = t[:end + 1]
+    return t
+
+
+# --------------------------------------------------------------------- vertex
+def _vertex_client(idx: int):
+    projects = _vertex_projects()
+    if not projects:
+        raise RuntimeError(
+            "vertex backend: set RRSI_VERTEX_PROJECTS to a comma-separated list of "
+            "GCP projects with Claude on Vertex AI enabled (and run "
+            "`gcloud auth application-default login`), or set RRSI_BACKEND=openai "
+            "with RRSI_BASE_URL / RRSI_API_KEY")
+    try:
+        from anthropic import AnthropicVertex
+    except ImportError:
+        raise RuntimeError("vertex backend: pip install 'anthropic[vertex]', or "
+                           "set RRSI_BACKEND=openai to use a stdlib-only "
+                           "OpenAI-compatible endpoint") from None
+    with _clients_lock:
+        c = _clients.get(("vertex", idx))
+        if c is None:
+            c = AnthropicVertex(**projects[idx])
+            _clients[("vertex", idx)] = c
+        return c
+
+
+def _call_vertex(idx: int, mdl: str, sys_prompt: str, prompt: str,
+                 cache_prefix: str | None, max_tokens: int,
+                 temperature: float | None, json_only: bool) -> str:
+    content = ([{"type": "text", "text": cache_prefix,
+                 "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": prompt}] if cache_prefix else prompt)
+    kwargs = {"model": mdl, "max_tokens": max_tokens,
+              "messages": [{"role": "user", "content": content}]}
+    if sys_prompt:
+        kwargs["system"] = sys_prompt
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    resp = _vertex_client(idx).messages.create(**kwargs)
+    text = "".join(b.text for b in resp.content
+                   if getattr(b, "type", "") == "text")
+    if not text:
+        raise RuntimeError(f"empty response from vertex ({mdl})")
+    return text
+
+
+# --------------------------------------------------------------------- openai
+def _post_json(url: str, key: str, payload: dict, timeout: float) -> dict:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {key}",
+                 "User-Agent": "rrsi/0.1"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        try:
+            detail = e.read().decode("utf-8", "replace")[:800]
+        except Exception:  # noqa: BLE001 - body may already be consumed
+            detail = e.reason
+        raise RuntimeError(f"HTTP {e.code} from {url}: {detail}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"cannot reach {url}: {e.reason}") from None
+    except TimeoutError:
+        raise RuntimeError(f"timeout after {timeout}s on {url}") from None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        raise RuntimeError(f"non-JSON body from {url}: {raw[:400]}") from None
+
+
+def _openai_text(resp: dict, url: str) -> str:
+    choices = resp.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"no choices from {url}: {json.dumps(resp)[:400]}")
+    ch = choices[0]
+    if ch.get("finish_reason") == "length":
+        raise RuntimeError(f"hit the token cap on {url} (finish_reason=length); "
+                           f"raise RRSI_MAX_TOKENS -- a truncated reply cannot be "
+                           f"parsed as JSON")
+    msg = ch.get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+    if isinstance(content, str) and content.strip():
+        return content
+    reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+    if isinstance(reasoning, str) and reasoning.strip():
+        return reasoning
+    raise RuntimeError(f"empty content from {url} (finish_reason="
+                       f"{ch.get('finish_reason')})")
+
+
+def _call_openai(idx: int, mdl: str, sys_prompt: str, prompt: str,
+                 cache_prefix: str | None, max_tokens: int,
+                 temperature: float | None, json_only: bool) -> str:
+    base, key = _endpoints()[idx]
+    # No cache_control field exists in this API, so the stable block goes at the
+    # very front of the system message: automatic prefix caching (DeepSeek and
+    # most gateways) then reuses it across the ~40 turns of one candidate.
+    system = (cache_prefix + "\n\n" + sys_prompt) if cache_prefix else sys_prompt
+    messages = ([{"role": "system", "content": system}] if system else []) + \
+               [{"role": "user", "content": prompt}]
+    field = _env("RRSI_TOKEN_FIELD") or "max_tokens"
+    if field not in ("max_tokens", "max_completion_tokens"):
+        raise SystemExit("RRSI_TOKEN_FIELD must be max_tokens or "
+                         "max_completion_tokens (OpenAI's o-series and gpt-5 "
+                         "reject max_tokens)")
+    payload = {"model": mdl, field: max_tokens, "messages": messages}
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if json_only and _env("RRSI_RESPONSE_FORMAT").lower() == "json":
+        payload["response_format"] = {"type": "json_object"}
+    url = _chat_url(base)
+    return _openai_text(_post_json(url, key, payload, _timeout()), url)
+
+
+def _timeout() -> float:
+    try:
+        return float(_env("RRSI_TIMEOUT") or 600)
+    except ValueError:
+        return 600.0
+
+
+# ------------------------------------------------------------------- generate
+def generate(prompt: str, system: str | None = None, max_retries: int = 6,
+             json_only: bool = False, model: str | None = None,
+             max_tokens: int | None = None, cache_prefix: str | None = None,
+             temperature: float | None = None) -> str:
+    mdl = _resolve_model(model)
+    sys_prompt = (system or "") + (_JSON_SUFFIX if json_only else "")
+    mt = int(max_tokens or _env("RRSI_MAX_TOKENS") or MAX_TOKENS)
+    temp = _temperature(temperature)
+    backend = _backend()
+    n = len(_vertex_projects()) if backend == "vertex" else len(_endpoints())
+    call = _call_vertex if backend == "vertex" else _call_openai
+    start = next(_rr)
+    last_err: Exception | None = None
+    tries = max(1, max_retries)
+    for attempt in range(tries):
+        idx = (start + attempt) % max(1, n)
+        try:
+            text = call(idx, mdl, sys_prompt, prompt, cache_prefix, mt, temp,
+                        json_only)
+            if not text or not text.strip():
+                raise RuntimeError("empty response")
+            return extract_json(text) if json_only else text
+        except Exception as e:  # noqa: BLE001 - rotate to the next endpoint
+            last_err = e
+            if attempt + 1 < tries:
+                time.sleep(min(2 ** attempt, 30) * _backoff())
+    raise RuntimeError(f"generate failed after {tries} tries "
+                       f"({backend} backend, model {mdl!r}, {n} endpoint(s)): "
+                       f"{last_err}")
+
+
+if __name__ == "__main__":
+    # `python3 -m rrsi.llm` reports the resolved configuration; add --ping to
+    # send one tiny call. Never spends a token without --ping.
+    import sys
+    backend = _backend()
+    try:
+        endpoints = ([p["project_id"] for p in _vertex_projects()]
+                     if backend == "vertex" else [u for u, _ in _endpoints()])
+    except RuntimeError as e:
+        endpoints = [f"<unconfigured: {e}>"]
+    print(json.dumps({"backend": backend, "model": _resolve_model(None),
+                      "endpoints": endpoints}, indent=1))
+    if "--ping" in sys.argv[1:]:
+        print(generate("Reply with exactly: OK", max_tokens=16))
+    elif not endpoints or endpoints[0].startswith("<unconfigured"):
+        print("configure an endpoint first: RRSI_VERTEX_PROJECTS, or "
+              "RRSI_BACKEND=openai with RRSI_BASE_URL / RRSI_API_KEY "
+              "(add --ping to send a test call)")

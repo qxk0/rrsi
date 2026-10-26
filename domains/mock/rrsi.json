@@ -1,0 +1,30 @@
+{
+ "_doc": "Mock instance for offline plumbing checks: 8 toy tasks, 3 operations, a one-file toy harness. S = fraction of trials matching the frozen verifier; C = the harness's own TOKENS constant. delta is fixed so a run needs no calibration; T = 2 rounds so the demo finishes in a second. Set repair_rounds = 0 so a screened-out candidate is recorded immediately instead of being sent back for repair.",
+ "T": 2,
+ "k": 2,
+ "m": 2,
+ "b_min": 1,
+ "b_max": 4,
+ "w": 3,
+ "m_draft": 1,
+ "delta": 0.02,
+ "delta_z": 2.0,
+ "beta0": 0.1,
+ "beta1": 4.0,
+ "w_s": 100.0,
+ "w_c": 15.0,
+ "w_n": 0.5,
+ "n_prune": 4,
+ "repair_rounds": 0,
+ "invalid_missing_frac": 0.2,
+ "n_fail_traces": 3,
+ "n_success_traces": 2,
+ "eval_parallel": 1,
+ "proposer_model": "mock-proposer",
+ "analyst_model": "mock-analyst",
+ "critic_model": "mock-critic",
+ "smoke_tasks": [
+  "t01",
+  "t05"
+ ]
+}
