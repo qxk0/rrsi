@@ -220,9 +220,13 @@ A trial record is self-contained enough to argue with:
  "reason": "...", "answer": "抱歉，无法为您办理退款。"}
 ```
 
-`rrsi.py --domain cs readjudicate` / `reevaluate` replay the decisions against
-the stored trials without re-running anything, which is how the selection rules
-can be audited after the fact.
+`rrsi.py --domain cs readjudicate --t <t>` re-applies Algorithm 2 to the stored
+trials of one round without re-running anything — verified to reproduce
+`r3/decisions.json` byte for byte — so the selection rules can be audited after
+the fact. It only accepts the latest round in the frontier; earlier rounds have
+to be trimmed first, because every later `S*` was measured against that round's
+outcome. `reevaluate --t <t>` is the other direction: it re-measures a round's
+trials after an infrastructure failure, reusing the resume-safe trial files.
 
 ## How the search roles are faked
 
