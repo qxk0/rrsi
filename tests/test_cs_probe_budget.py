@@ -468,14 +468,35 @@ def test_the_journal_restores_spend_across_processes():
             # An explicit reset is the only way to buy a fresh allowance.
             led4 = probe.Ledger(2, 10 ** 9, journal=probe.Journal(path),
                                 exp="expA", reset=True)
-            check("journal: --reset-spend starts at zero", led4.restored["calls"] == 0)
+            check("journal: --reset-spend starts at zero",
+                  led4.calls == 0, str(led4.calls))
+            check("journal: but it still knows what it is ignoring",
+                  led4.restored["calls"] == 2, str(led4.restored["calls"]))
+            check("journal: and --reset-spend does not skip the integrity check",
+                  led4.blocked is None, str(led4.blocked))
 
-        # A torn line (power loss mid-write) must not take the report down.
+        # A torn line (power loss mid-write) is not skipped any more: the request
+        # it was recording very likely went out, so it is charged at a stated
+        # worst case rather than dropped. `bad` still counts the damage.
+        base = probe.Journal(path).snapshot("expA")["totals"]
         with path.open("a", encoding="utf-8") as f:
             f.write('{"ev": "reserve", "exp": "expA", "cal\n')
-        tot = probe.Journal(path).totals("expA")
-        check("journal: a torn line is skipped, the rest still sums",
-              tot["calls"] == 2 and tot["bad"] == 1, str(tot))
+        snap = probe.Journal(path).snapshot(
+            "expA", ceiling={"est_in": 100.0, "est_out": 512.0, "usd": 0.001})
+        tot = snap["totals"]
+        check("journal: a torn tail does not take the report down",
+              snap["state"] == "torn", snap["state"])
+        check("journal: the readable part still sums",
+              tot["calls"] == base["calls"] + 1, str(tot["calls"]))
+        check("journal: the torn tail is charged, not skipped",
+              tot["uncertain"] == 1
+              and abs(tot["est_in"] - (base["est_in"] + 100.0)) < 1e-9,
+              f"uncertain={tot['uncertain']} est_in={tot['est_in']:.1f} "
+              f"base={base['est_in']:.1f}")
+        check("journal: and the charge is in dollars as well as tokens",
+              abs(tot["usd"] - 0.001) < 1e-9, f"${tot['usd']:.4f}")
+        check("journal: the damage is still reported", tot["bad"] == 1,
+              str(tot["bad"]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1160,71 +1181,278 @@ def test_a_torn_journal_tail_is_charged_not_skipped():
     """A half-written last line is a request whose reservation never finished.
 
     Skipping it would be the one error direction that loosens the cap: that call
-    was very likely sent. So a torn tail becomes a reservation of unknown size --
-    the call cap tightens by one, the token cap gains nothing it cannot justify --
-    while a *mid-file* bad line is counted separately instead of charged, because
-    append-only writes cannot tear an earlier line.
+    was very likely sent. So the tail is charged at a **stated bound** -- the
+    largest request this run could have sent, in tokens *and* in money, not just
+    one call's worth of quota -- and the charge is then written onto the record as
+    a `seal`, so a later reader sums a fact instead of re-deriving a guess and
+    cannot charge it twice.
     """
     tmp = Path(tempfile.mkdtemp(prefix="probe_torn_"))
     try:
         jp = tmp / "s.jsonl"
         j = probe.Journal(jp)
-        j.append({"ev": "reserve", "exp": "e", "calls": 1, "est_in": 10,
-                  "est_out": 10, "usd": 0.0})
+        j.append({"ev": "reserve", "exp": "e", "req": "r1", "calls": 1,
+                  "est_in": 10.0, "est_out": 10.0, "usd": 0.001})
         with jp.open("a", encoding="utf-8") as f:
-            f.write('{"ev": "reserve", "exp": "e", "calls": 1, "est_in"')
-        t = j.totals("e")
-        check("torn: the readable line still sums", t["calls"] == 1, str(t["calls"]))
-        check("torn: it is reported as bad", t["bad"] == 1, str(t["bad"]))
-        check("torn: the tail is counted as a torn reservation", t["torn"] == 1,
-              str(t["torn"]))
-        led = probe.Ledger(10, 10 ** 9, journal=j, exp="e")
-        check("torn: the ledger charges it against the call cap",
-              led.reserved_calls == 2, str(led.reserved_calls))
-        check("torn: and it shows up as an unsettled request",
-              led.unsettled >= 1, str(led.unsettled))
+            f.write('{"ev": "reserve", "exp": "e", "req": "r2", "cal')
 
-        jp2 = tmp / "m.jsonl"
-        jp2.write_text('{"ev": "reserve", "exp": "e", "calls": 1}\nnot json\n'
+        ceil = {"est_in": 50.0, "est_out": 512.0, "usd": 0.002}
+        snap = j.snapshot("e", ceiling=ceil)
+        t = snap["totals"]
+        check("torn: the state names the problem", snap["state"] == "torn",
+              snap["state"])
+        check("torn: the readable part still sums", t["calls"] == 2,
+              str(t["calls"]))
+        check("torn: the tail is charged its tokens, not just its call slot",
+              abs(t["est_in"] - 60.0) < 1e-9 and abs(t["est_out"] - 522.0) < 1e-9,
+              f"in={t['est_in']} out={t['est_out']}")
+        check("torn: and its money", abs(t["usd"] - 0.003) < 1e-9,
+              f"${t['usd']:.4f}")
+        check("torn: it is marked uncertain rather than measured",
+              t["uncertain"] == 1, str(t["uncertain"]))
+        check("torn: the damage is still reported", t["bad"] == 1,
+              str(t["bad"]))
+
+        # Sealing turns the guess into a record: same totals, no second charge.
+        j2 = probe.Journal(jp)
+        j2.seal_torn("e", snap["charged"], "test")
+        snap2 = probe.Journal(jp).snapshot("e", ceiling=ceil)
+        t2 = snap2["totals"]
+        check("seal: an explained tail is no longer a torn state",
+              snap2["state"] == "ok", snap2["state"])
+        check("seal: the totals do not move", t2["calls"] == 2
+              and abs(t2["est_in"] - 60.0) < 1e-9, f"{t2['calls']}/{t2['est_in']}")
+        check("seal: the uncertainty survives the seal", t2["uncertain"] == 1,
+              str(t2["uncertain"]))
+        check("seal: and no new charge is offered",
+              not snap2.get("charged"), str(snap2.get("charged")))
+
+        # Without a bound, the snapshot refuses rather than inventing one.
+        jp3 = tmp / "u.jsonl"
+        jp3.write_text('{"ev": "reser', encoding="utf-8")
+        snap3 = probe.Journal(jp3).snapshot("e")
+        check("torn: no provable bound and no history means refuse, not guess",
+              snap3["state"] == "unbounded", snap3["state"])
+        check("torn: and it says why", "no finite upper bound"
+              in "; ".join(snap3["problems"]), str(snap3["problems"])[:120])
+
+        # Mid-file damage cannot come from a crash, so it is an error.
+        jp4 = tmp / "m.jsonl"
+        jp4.write_text('{"ev": "reserve", "exp": "e", "calls": 1}\nnot json\n'
                        '{"ev": "settle", "exp": "e", "n": 1}\n',
                        encoding="utf-8")
-        t2 = probe.Journal(jp2).totals("e")
+        snap4 = probe.Journal(jp4).snapshot("e", ceiling=ceil)
         check("torn: mid-file damage is not mistaken for a torn tail",
-              t2["bad"] == 1 and t2["torn"] == 0,
-              f"bad={t2['bad']} torn={t2['torn']}")
+              snap4["state"] == "corrupt", snap4["state"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_the_report_never_calls_an_uncertain_reservation_confirmed_spend():
+    """The accounting rule, checked at the last place it can be broken: the print.
+
+    A reservation whose usage never came back has to be charged against the cap
+    -- otherwise the cap silently widens -- but it must not be presented as
+    usage. The failure this guards against is not arithmetic, it is the *label*:
+    `spent: 5 calls, est 12,340` reads as a measurement, and a reader computing a
+    per-ticket average from it would be averaging a worst-case bound.
+
+    So the report states the split on its own line: confirmed vs uncertain, and
+    which of the uncertain ones came from an unreadable line rather than a
+    timeout. Charged, named, and not folded in.
+    """
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("report split: skipped (run `python3 domains/cs/run_demo.py` first)",
+              True)
+        return
+    reply = _ok(json.dumps({"final": "订单 O1001 当前状态：已签收。"}))
+    tmp = Path(tempfile.mkdtemp(prefix="probe_split_"))
+    jp = tmp / "s.jsonl"
+    argv = ["--limit", "1", "--confirm", "--max-calls", "20",
+            "--max-tokens", "60000", "--spend-ledger", str(jp)]
+    tag = f"split-{os.getpid()}-{int(time.time()) % 100000}"
+    try:
+        with serving([reply] * 8) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+                code1, out1 = _run_probe(argv)
+                check("report split: the first run settles cleanly", code1 == 0
+                      and "2 confirmed" in out1, out1[-300:])
+                check("report split: with nothing uncertain, it says so plainly",
+                      "uncertain" not in out1, out1[-300:])
+
+                # A crash in the middle of a write: one request that may have
+                # been sent, and whose usage nobody will ever see.
+                with jp.open("a", encoding="utf-8") as f:
+                    f.write('{"ev": "reserve", "exp": "e", "req": "rX", "cal')
+
+                code2, out2 = _run_probe(argv)
+                check("report split: a torn tail does not stop the run",
+                      code2 == 0, f"exit={code2}\n{out2[-300:]}")
+                head = [ln for ln in out2.splitlines()
+                        if "spent by this experiment:" in ln]
+                check("report split: the spend line names the split",
+                      bool(head) and "2 confirmed" in head[0]
+                      and "1 uncertain" in head[0], str(head))
+                check("report split: and says which uncertain one it is",
+                      bool(head) and "from an unreadable line" in head[0],
+                      str(head))
+                check("report split: the confirmed totals are stated separately",
+                      "NOT confirmed spend" in out2, out2[-300:])
+                check("report split: it still points at the provider's page",
+                      "provider's own usage page" in out2, out2[-300:])
+
+                # And the seal it just wrote must not be charged on the next read.
+                t = probe.Journal(jp).snapshot()["totals"]
+                check("report split: the seal is not charged a second time",
+                      t["calls"] == 3 and t["uncertain"] == 1,
+                      f"{t['calls']} calls / {t['uncertain']} uncertain")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_the_journal_detects_edits_duplicates_and_dangling_settlements():
+    """The four ways a ledger stops being a record of what happened.
+
+    A hash chain catches an edit (any line's bytes are committed to by every
+    following line). Request ids catch a settle written twice and a settle for a
+    request that was never authorised. None of these may be repaired silently:
+    each one is a reason to stop, because the number they produce is
+    indistinguishable from an honest one.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_chain_"))
+    try:
+        jp = tmp / "s.jsonl"
+        j = probe.Journal(jp)
+        j.append({"ev": "start", "exp": "e", "ids": [], "set": "x", "k": 1,
+                  "model": "m"})
+        j.append({"ev": "reserve", "exp": "e", "req": "r1", "calls": 1,
+                  "est_in": 100.0, "est_out": 512.0, "usd": 0.01})
+        j.append({"ev": "settle", "exp": "e", "req": "r1", "n": 1, "in": 90,
+                  "out": 20})
+        ok = probe.Journal(jp).snapshot("e")
+        check("chain: an untouched journal verifies", ok["state"] == "ok",
+              ok["state"])
+        check("chain: its numbers add up",
+              ok["totals"]["calls"] == 1 and ok["totals"]["in"] == 90,
+              str(ok["totals"]))
+
+        # An edit: lower the reservation, as an operator covering a overspend
+        # would. The sum would still look plausible -- the chain does not.
+        lines = jp.read_text(encoding="utf-8").splitlines()
+        lines[1] = lines[1].replace('"est_in": 100.0', '"est_in": 10.0')
+        jp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        bad = probe.Journal(jp).snapshot("e")
+        check("chain: a lowered record is caught, not summed",
+              bad["state"] == "tampered", bad["state"])
+        check("chain: and the report can name the line",
+              bad["tampered_at"] == 2, str(bad["tampered_at"]))
+
+        # A settle written twice: the totals would double an honest request.
+        jp2 = tmp / "dup.jsonl"
+        k = probe.Journal(jp2)
+        k.append({"ev": "reserve", "exp": "e", "req": "r1", "calls": 1,
+                  "est_in": 10.0, "est_out": 10.0, "usd": 0.001})
+        k.append({"ev": "settle", "exp": "e", "req": "r1", "n": 1, "in": 5,
+                  "out": 5})
+        k.append({"ev": "settle", "exp": "e", "req": "r1", "n": 1, "in": 5,
+                  "out": 5})
+        dup = probe.Journal(jp2).snapshot("e")
+        check("chain: a request settled twice is a duplicate, not a bigger bill",
+              dup["state"] == "duplicate", dup["state"])
+
+        # A settle for a request that was never authorised.
+        jp3 = tmp / "dang.jsonl"
+        m = probe.Journal(jp3)
+        m.append({"ev": "settle", "exp": "e", "req": "ghost", "n": 1, "in": 5,
+                  "out": 5})
+        dang = probe.Journal(jp3).snapshot("e")
+        check("chain: a settlement without a reservation is dangling",
+              dang["state"] == "dangling", dang["state"])
+
+        # And a ledger in any of those states must block the run, not warn.
+        led = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e",
+                           call_ceiling={"est_in": 1, "est_out": 1, "usd": 0})
+        check("chain: a tampered ledger blocks the run", bool(led.blocked),
+              str(led.blocked)[:80])
+        try:
+            led.guard({"system": "", "prompt": "", "max_tokens": 8})
+            raised = None
+        except Exception as e:                              # noqa: BLE001
+            raised = e
+        check("chain: and the guard refuses instead of spending",
+              isinstance(raised, P.LedgerCorrupt), type(raised).__name__)
+        check("chain: a refusal is not a budget stop, so it is not retried",
+              not isinstance(raised, llm.BudgetExceeded))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_two_processes_do_not_each_get_the_whole_budget():
-    """The guard re-reads the shared journal, so another writer's reservation counts.
+    """The explicit model: one probe process per journal, and the OS enforces it.
 
-    A cap each process evaluates against its own memory is a cap per process --
-    the same failure as a cap per restart, reached by another route. This asserts
-    the weaker, true property: a reservation written by *someone else* is seen at
-    the next request, so the window of disagreement is one request rather than one
-    run. It is not atomic, and the report says so instead of implying otherwise.
+    Re-reading the journal before each request narrows the race but cannot close
+    it -- two processes can still both read the same balance and each be
+    authorised once. So the answer is not a better refresh, it is refusing the
+    second process. The lock is an OS lock rather than a lock *file*, because a
+    file's existence cannot distinguish a live holder from a `kill -9`'d one.
     """
     tmp = Path(tempfile.mkdtemp(prefix="probe_conc_"))
     try:
         jp = tmp / "s.jsonl"
+        lock1 = probe._ProcLock(jp)
+        check("lock: the first process takes the journal", lock1.acquire())
+        lock2 = probe._ProcLock(jp)
+        check("lock: a second process is refused", not lock2.acquire())
+        lock1.release()
+        lock3 = probe._ProcLock(jp)
+        check("lock: releasing lets the next one in", lock3.acquire())
+        lock3.release()
+
+        # With the lock held, the ledger still adopts the journal rather than
+        # its own memory: a record written by an earlier process counts.
         a = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e")
-        b = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e")
-        info = {"system": "", "prompt": "", "max_tokens": 512}
-        a.guard(info)
-        check("concurrency: the first process reserved one call",
+        a.guard({"system": "", "prompt": "", "max_tokens": 512})
+        check("ledger: the reservation is on disk before it is in memory",
               a.calls == 1, str(a.calls))
-        b.calls = 0                       # as if it had read the file earlier
-        b.refresh()
-        check("concurrency: a re-read sees the other process's reservation",
+        b = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e")
+        check("ledger: a second reader adopts it, because disk is the fact",
               b.calls == 1, str(b.calls))
-        b.guard(info)
-        a.refresh()
-        check("concurrency: the two reservations sum on both sides",
-              a.calls == 2 and b.calls == 2, f"{a.calls}/{b.calls}")
-        n = jp.read_text(encoding="utf-8").count('"ev": "reserve"')
-        check("concurrency: the journal holds both, so neither is invisible",
-              n == 2, str(n))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_refresh_treats_a_shrinking_journal_as_a_fault():
+    """Disk is the fact, so disk may not be *smaller* than what we wrote.
+
+    `max(memory, disk)` would have hidden exactly this: the file loses a record,
+    memory still holds the old number, the total looks unchanged, and the run
+    carries on against a budget that no longer exists on disk.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_shrink_"))
+    try:
+        jp = tmp / "s.jsonl"
+        j = probe.Journal(jp)
+        led = probe.Ledger(10, 10 ** 9, journal=j, exp="e")
+        led.guard({"system": "", "prompt": "", "max_tokens": 512})
+        led.guard({"system": "", "prompt": "", "max_tokens": 512})
+        check("refresh: two reservations are in memory and on disk",
+              led.calls == 2, str(led.calls))
+
+        # Drop the last record, as a hand edit or a truncated restore would.
+        lines = jp.read_text(encoding="utf-8").splitlines()
+        jp.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+        try:
+            led.refresh()
+            raised = None
+        except Exception as e:                              # noqa: BLE001
+            raised = e
+        check("refresh: a journal that lost a record stops the run",
+              isinstance(raised, P.LedgerCorrupt), type(raised).__name__)
+        check("refresh: it says which counter shrank",
+              "fewer" in str(raised), str(raised)[:110])
+        check("refresh: and names it as a budget fault, not a policy one",
+              led.blocked is not None and "budget" in led.blocked, str(led.blocked))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1350,7 +1578,10 @@ def main() -> int:
                test_the_caliber_verdict_separates_inside_from_outside,
                test_the_probe_records_requested_and_served_separately_per_call,
                test_a_torn_journal_tail_is_charged_not_skipped,
+               test_the_report_never_calls_an_uncertain_reservation_confirmed_spend,
+               test_the_journal_detects_edits_duplicates_and_dangling_settlements,
                test_two_processes_do_not_each_get_the_whole_budget,
+               test_refresh_treats_a_shrinking_journal_as_a_fault,
                test_provider_billed_is_unknown_until_supplied,
                test_the_caliber_probe_spends_two_calls_and_names_the_verdict,
                test_the_caliber_probe_refuses_without_confirm,

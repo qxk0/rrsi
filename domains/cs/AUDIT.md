@@ -196,7 +196,7 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 105 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 191 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the
@@ -238,8 +238,12 @@ Fixed with `runs/cs/probe_spend.jsonl`: an append-only journal where each reques
 is **reserved before it is sent** and settled with the provider's usage
 afterwards. Counters start from the journal, so a resume has less budget left
 rather than a new allowance; `--reset-spend` is the only way to get a fresh one
-and it prints what it is ignoring. A torn last line is skipped rather than fatal
-(it can only lose one call's record, and every other line still sums).
+and it prints what it is ignoring. A torn last line is **charged, not skipped**:
+that request was very likely sent, so dropping it would be the one direction that
+loosens the cap. It is costed at a stated bound (the largest request this run
+could send: estimated input + full `max_tokens`), in tokens *and* in dollars, and
+a `seal` record then states that cost on the record so a later reader sums a fact
+instead of re-deriving a guess — and cannot charge it twice.
 
 The three questions, answered against the code rather than the intent:
 
@@ -304,24 +308,41 @@ estimate would be the one error that looks like a fact.
 
 **A duplicate start.** Two probes on the same experiment both read the journal,
 both see the same spent total, and both conclude the whole cap is theirs — a cap
-per process reached by a different route than the restart bug. Fixed without a
-lock: `Ledger.guard` re-reads the shared journal before every request and takes
-`max(memory, disk)`, so another process's reservation is honoured. That shrinks
-the window from one run to one request, and the report states the residual —
-two processes reaching the guard in the same millisecond can each be authorised
-one request, so the overshoot is bounded by *one request per concurrent process*,
-not by zero. A lock file was rejected on purpose: it has a lifetime problem after
-`kill -9`, and a stale one can wedge the probe for a failure mode that is already
-bounded.
+per process reached by a different route than the restart bug. Re-reading the
+journal before every request is necessary and not sufficient: it shrinks the
+window from one run to one request, and an append-only counter is still not
+atomic. So the window is closed by the operating system: `_ProcLock` takes an
+exclusive `msvcrt.locking` / `fcntl.flock` on the journal for the whole process
+lifetime, and a second probe is **refused at startup with exit 3, before it can
+spend**. Unlike a lock *file*, this has no lifetime problem — the kernel releases
+it when the process dies, so `kill -9` cannot wedge the next run and a stale file
+is harmless, because holding it is what matters, not existing.
+
+The residual is stated rather than hidden: this is correct for exactly one
+process on one host. The lock is advisory (a program that does not use this code
+will not respect it) and `msvcrt`/`flock` over an NFS/SMB share is not reliable
+mutual exclusion; multi-host would need a lease in a real database.
 
 **A torn journal line.** Every write is one complete line followed by `fsync`, so
 an append cannot damage an earlier line — but a process killed mid-write leaves a
 half line at the tail. Skipping it would be the one direction that *loosens* the
 cap: that request was very likely sent. So a bad line at the end of the file is
-counted as a reservation of unknown size (the call cap tightens by one; its
-tokens cannot be recovered, so the token total is a floor rather than a fit), and
-the report prints how many. A bad line *not* at the end cannot come from a crash,
-so it is counted separately rather than silently charged.
+costed at a **stated bound** — the largest prompt this run could send plus a full
+`max_tokens`, in tokens and in dollars, not just one call's worth of quota — and
+then sealed, once. If no provable bound exists the state is `unbounded` and the
+run refuses to start rather than inventing one. A bad line *not* at the end
+cannot come from a crash, so it is `corrupt` and also refuses: an unexplained
+line means somebody edited the file.
+
+**A cache that could beat the disk.** The ledger used to take `max(memory, disk)`
+on every refresh, which handles monotonic growth and nothing else — a record
+deleted or edited *downward* would have been papered over by whichever number was
+larger. `refresh()` now adopts the journal wholesale and treats a **shrink** as a
+fault (`LedgerCorrupt`): fewer calls, reservations or tokens than this process
+already wrote means history was lost, and a budget that loses history is not a
+cap. `LedgerCorrupt` lives in `policy.py` so that it survives `act()`'s exception
+wrapping — recorded as "the policy raised", a corrupt ledger would look like an
+endpoint problem and be retried on the next ticket.
 
 ### Which model answered is a different question from which model you asked for
 

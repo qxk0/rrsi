@@ -103,6 +103,22 @@ _usage = threading.local()
 # whose report says "model: deepseek-flash" when the endpoint served something
 # else is a run whose cost per token is unknown.
 _meta = threading.local()
+# Correlation id of the request in flight, per thread, set by the spend guard.
+# Nothing in this module interprets it; it exists so that a caller which
+# authorises a request before it is sent can match the authorisation to the
+# usage that eventually comes back. Without it, a journal is two independent
+# streams of numbers and "settled twice" cannot be told from "settled once".
+_req = threading.local()
+
+
+def set_request_id(rid: str | None) -> None:
+    """Name the request that is about to be sent. Purely a correlation handle."""
+    _req.value = rid
+
+
+def last_request_id() -> str | None:
+    """The id the guard gave the most recent call, or None if there was none."""
+    return getattr(_req, "value", None)
 
 
 def last_usage() -> dict | None:
@@ -486,6 +502,7 @@ def generate(prompt: str, system: str | None = None, max_retries: int = 6,
     temp = _temperature(temperature)
     _usage.value = None                    # a failure must not leave a stale bill
     _meta.value = None                     # nor a stale model id
+    _req.value = None                      # nor a stale correlation id
     backend = _backend()
     n = len(_vertex_projects()) if backend == "vertex" else len(_endpoints())
     call = _call_vertex if backend == "vertex" else _call_openai

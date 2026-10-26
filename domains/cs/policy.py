@@ -140,6 +140,18 @@ def render(data: dict) -> str:
     return f"已完成：{json.dumps(data, ensure_ascii=False)}"
 
 
+class LedgerCorrupt(RuntimeError):
+    """The spend journal cannot be trusted, so no request may be authorised.
+
+    Lives here rather than in `probe.py` because it has to survive the policy's
+    exception handling: `act()` wraps everything else into `PolicyError`, and a
+    corrupted ledger recorded as "the policy raised" would look like an endpoint
+    problem and be re-tried on the next ticket. Distinct from a budget stop on
+    purpose -- "out of budget" is a normal end of a run, while "the ledger is
+    inconsistent" is a state a human has to look at.
+    """
+
+
 class PolicyError(RuntimeError):
     """The policy failed to produce a decision (transport, auth, bad reply).
 
@@ -222,6 +234,10 @@ class LLMPolicy:
             # not be recorded as one ticket scoring 0 and then be retried for the
             # remaining tickets.
             raise
+        except LedgerCorrupt:
+            # Same reasoning as a spend stop, for the same reason: this is about
+            # the bookkeeping, not the model.
+            raise
         except Exception as e:                                # noqa: BLE001
             raise PolicyError(f"{type(e).__name__}: {e}") from None
         u = llm.last_usage()
@@ -252,11 +268,23 @@ class LLMPolicy:
         # unknown fields here would make "the provider never reported reasoning
         # tokens" indistinguishable from "the provider reported them under a
         # name we did not read".
+        #
+        # `req` is the ledger's authorisation id for this very request. It is
+        # what lets the journal pair a `reserve` with its `settle`; a run of
+        # totals without it cannot tell a retried request from a double-charged
+        # one.
         meta = llm.last_meta() or {}
-        if meta:
-            row = {k: meta[k] for k in
-                   ("requested", "served", "id", "finish", "fp", "usage_raw")
-                   if meta.get(k) is not None}
+        row = {k: meta[k] for k in
+               ("requested", "served", "id", "finish", "fp", "usage_raw")
+               if meta.get(k) is not None}
+        row.update({"req": llm.last_request_id(),
+                    "input": int((u or {}).get("input") or 0),
+                    "output": int((u or {}).get("output") or 0)})
+        for extra in ("cached", "reasoning"):
+            if (u or {}).get(extra):
+                row[extra] = int(u[extra])
+        self.spent.setdefault("calls_log", []).append(row)
+        if row:
             self.spent.setdefault("evidence", []).append(row)
         return self._parse(raw)
 

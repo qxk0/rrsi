@@ -243,10 +243,12 @@ is the most expensive kind of misreport, because it looks like a fact.
 
 `tests/test_cs_probe_budget.py` proves the properties that could each look right
 and still spend money — nothing is sent, nothing is retried, nothing is recorded
-as a trial, no restart resets the budget, a torn journal tail is charged instead
-of skipped, two processes do not each get the whole budget, and the amount is
-capped in dollars as well as tokens — by counting HTTP requests on a fake
-endpoint (156 checks, offline).
+as a trial, no restart resets the budget, a torn journal tail is charged in tokens
+and dollars rather than skipped, a second process is refused instead of sharing the
+cap, a ledger that shrinks is a fault rather than fresh room, an uncertain
+reservation is never printed as confirmed usage, and the amount is capped in
+dollars as well as tokens — by counting HTTP requests on a fake endpoint (191
+checks, offline).
 
 The ten hand-written tickets are a **smoke test of the plumbing**, not an effect
 size. If the two arms tie, the result is not "the harness is useless": the

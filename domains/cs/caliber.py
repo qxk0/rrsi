@@ -66,7 +66,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(HERE))
 
 from rrsi import llm                                          # noqa: E402
-from probe import Journal, Ledger, est_tokens                 # noqa: E402
+from probe import Journal, Ledger, _ProcLock, est_tokens      # noqa: E402
+import policy as P                                            # noqa: E402
 
 # A system block long enough to be worth caching (providers usually cache only
 # once a prefix clears a few dozen tokens) and stable across both requests, so
@@ -157,11 +158,36 @@ def main() -> int:
 
     ledger_path = Path(args.spend_ledger or os.environ.get("RRSI_CS_SPEND_LEDGER")
                        or (ROOT / "runs" / "cs" / "probe_spend.jsonl"))
+    # Same journal, same rule: one writer at a time. A calibration run that
+    # shared a journal with a probe would be two processes each believing they
+    # own the cap.
+    lock = _ProcLock(ledger_path)
+    if not lock.acquire():
+        print(f"refusing to spend: another run holds {lock.path}.")
+        return 3
+    try:
+        return _measure(args, ledger_path, asked)
+    finally:
+        lock.release()
+
+
+def _measure(args, ledger_path: Path, asked: str) -> int:
     journal = Journal(ledger_path)
     exp = "caliber-" + time.strftime("%H%M%S")
+    ceiling = {"est_in": est_tokens(SYSTEM) + est_tokens(QUESTION),
+               "est_out": float(args.max_tokens_per_call)}
+    ceiling["usd"] = ((ceiling["est_in"] * args.price_in
+                       + ceiling["est_out"] * args.price_out) / 1e6)
     ledger = Ledger(args.max_calls, args.max_tokens, journal=journal, exp=exp,
                     max_usd=args.max_usd, price_in=args.price_in,
-                    price_out=args.price_out)
+                    price_out=args.price_out, call_ceiling=ceiling)
+    if ledger.blocked:
+        print(f"refusing to spend: {ledger.blocked}")
+        return 3
+    if ledger.torn:
+        print(f"! the journal ends with an unreadable line: charged "
+              f"~{ceiling['est_in']:,.0f} in + {ceiling['est_out']:,.0f} out "
+              f"({ceiling['usd']:.6f}) as a seal, and not counted as measured")
     journal.append({"ev": "start", "exp": exp, "ids": [], "set": "caliber",
                     "k": 1, "model": asked, "reset": False})
     llm.set_guard(ledger.guard)
@@ -170,14 +196,25 @@ def main() -> int:
     try:
         for i in range(2):
             text, usage, meta = _one(QUESTION, args.max_tokens_per_call)
-            ledger.charge(dict(usage, calls=1,
-                               evidence=[{k: meta[k] for k in
-                                          ("requested", "served", "id",
-                                           "finish", "fp", "usage_raw")
-                                          if meta.get(k) is not None}]))
+            row = {k: meta[k] for k in ("requested", "served", "id", "finish",
+                                        "fp", "usage_raw")
+                   if meta.get(k) is not None}
+            row.update({"req": llm.last_request_id(),
+                        "input": int(usage.get("input") or 0),
+                        "output": int(usage.get("output") or 0)})
+            for extra in ("cached", "reasoning"):
+                if usage.get(extra):
+                    row[extra] = int(usage[extra])
+            ledger.charge({"calls": 1, "calls_log": [row],
+                           "input": row["input"], "output": row["output"],
+                           "cached": row.get("cached", 0),
+                           "reasoning": row.get("reasoning", 0),
+                           "served": [row["served"]] if row.get("served") else []})
             rows.append({"i": i + 1, "text": text, "usage": usage, "meta": meta})
     except llm.BudgetExceeded as e:
         print(f"\nstopped by the spend guard: {e}")
+    except P.LedgerCorrupt as e:
+        print(f"\nstopped: the spend journal cannot be trusted: {e}")
     finally:
         llm.set_guard(None)
 

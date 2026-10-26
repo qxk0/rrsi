@@ -211,13 +211,15 @@ class CSDomain(Domain):
                                 "audit": [{"tool": t, "args": a, "ok": o, "code": c}
                                           for t, a, o, c in world.audit],
                                 "error": None})
-                except llm.BudgetExceeded as e:
+                except (llm.BudgetExceeded, P.LedgerCorrupt) as e:
                     # A local spend limit is not a trial result, so it must not
                     # be written as one: a 0 here would be a fabricated
                     # observation, and on the next run the file would be reused
                     # as if it were a measurement. Hand the bill collected so far
                     # back to the caller through the exception, so an aborted run
                     # still reports what it really spent, then stop everything.
+                    # A ledger-integrity stop is the same shape: the trial is
+                    # unfinished, not failed.
                     e.policy_spent = dict(getattr(brain, "spent", None) or {})
                     raise
                 except P.PolicyError as e:        # the brain failed, not the harness

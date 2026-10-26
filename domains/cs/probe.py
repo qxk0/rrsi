@@ -48,9 +48,11 @@ endpoint: a refused attempt sends nothing.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -70,105 +72,279 @@ RUNS = ROOT / "runs"
 
 
 # ---------------------------------------------------------------- spending --
+GENESIS = "0" * 16
+UNCERTAIN = "uncertain_reservation"
+
+
+def _chain(prev: str, rec: dict) -> str:
+    body = json.dumps(rec, sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":"))
+    return hashlib.sha256((prev + body).encode("utf-8")).hexdigest()[:16]
+
+
+# The exception lives in `policy` so it can pass through the policy's own error
+# wrapping; aliased here because this is where a reader expects it.
+LedgerCorrupt = P.LedgerCorrupt
+
+
 class Journal:
-    """Append-only record of every request this probe ever sent, on disk.
+    """An append-only, tamper-evident log of every request, on disk.
 
     Why a file: a cap that lives only in a process is a cap on *one attempt*.
-    Stop and restart, and the same `--max-calls 40` authorises another 40 -- so
-    "hard limit" would mean "hard limit per crash". A crash-safe append-only
-    journal is the cheapest thing that survives a kill -9: each line is written
-    and flushed before the request goes out, so a request that was cut off
-    mid-flight is still counted on the next run.
+    Stop and restart, and the same `--max-calls 80` authorises another 80 -- so
+    "hard limit" would mean "hard limit per crash". A crash-safe append-only log
+    is the cheapest thing that survives a `kill -9`: each record is written and
+    fsynced before the request goes out.
 
-    A torn last line (power loss mid-write) is skipped rather than fatal: it can
-    only lose the record of one call, and every other line still sums.
+    Why a hash chain: a plain pile of numbers cannot tell an edited record from
+    one that was always smaller. Every record here commits to the entire history
+    before it, so a changed byte breaks the chain at that record and the reader
+    can name the line. That is the difference between "the total is 2,400" and
+    "the total is 2,400 and no one has edited the file since it was written".
 
-    Lines are one of
-      {"ev": "reserve", "exp": ..., "calls": 1, "est_in": .., "est_out": ..}
-      {"ev": "settle",  "exp": ..., "in": .., "out": .., "cached": .., ...}
+    Records, one per line, `req` tying a reservation to its settlement:
+
+      {"ev": "start",   "exp", "ids", "set", "k", "model"}
+      {"ev": "reserve", "exp", "req", "calls", "est_in", "est_out", "usd", "model"}
+      {"ev": "settle",  "exp", "req", "n", "in", "out", "cached", "reasoning"}
+      {"ev": "seal",    "exp", "torn", "calls", "est_in", "est_out", "usd", "note"}
+
+    A `seal` is how an interrupted write stops being ambiguous: it states the
+    conservative cost of the unreadable line it follows, once, on the record.
     """
 
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._tail: str | None = None
 
-    def totals(self, exp: str | None = None) -> dict:
-        """Sum the journal, optionally for one experiment. Never raises.
+    # -- raw access ------------------------------------------------------
+    def _records(self) -> list[tuple[dict | None, bool]]:
+        """[(record | None, unreadable)] in file order, blank lines dropped."""
+        out: list[tuple[dict | None, bool]] = []
+        if not self.path.exists():
+            return out
+        for line in self.path.read_text(encoding="utf-8",
+                                         errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append((json.loads(line), False))
+            except json.JSONDecodeError:
+                out.append((None, True))
+        return out
 
-        `reserved_calls` and `settled_calls` are the two halves that matter for
-        an abnormal exit: a request can be reserved and never settled (timeout,
-        crash, a provider that returns no `usage`). Those calls are neither a
-        confirmed bill nor free -- they are spend of unknown size, and the
-        difference between the two counts is the only honest way to say so.
+    def tail(self) -> str:
+        """Chain head of the last readable record (GENESIS when there is none)."""
+        if self._tail is None:
+            last = GENESIS
+            for rec, _bad in self._records():
+                if rec and rec.get("chain"):
+                    last = rec["chain"]
+            self._tail = last
+        return self._tail
+
+    def append(self, rec: dict) -> dict:
+        """Write one record, chained to its predecessor, and fsync it."""
+        rec = {k: v for k, v in rec.items() if k != "chain"}
+        rec["t"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        rec["chain"] = _chain(self.tail(), rec)
+        # A torn tail has no terminating newline. Appending straight onto it
+        # would fuse the two records into one unreadable line and destroy the new
+        # one as well, so the newline goes first -- which also leaves the
+        # fragment as a line of its own, exactly as `snapshot` assumes.
+        needs_nl = False
+        if self.path.exists() and self.path.stat().st_size:
+            with self.path.open("rb") as f:
+                f.seek(-1, os.SEEK_END)
+                needs_nl = f.read(1) != b"\n"
+        with self.path.open("a", encoding="utf-8") as f:
+            if needs_nl:
+                f.write("\n")
+            f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        self._tail = rec["chain"]
+        return rec
+
+    # -- reading ---------------------------------------------------------
+    def snapshot(self, exp: str | None = None, ceiling: dict | None = None) -> dict:
+        """Totals plus a verdict on whether they can be trusted.
+
+        The verdict is the point. `totals()` used to return a sum and nothing
+        else, which meant every failure mode -- an edited line, a settled-twice
+        request, a half-written record -- arrived as a slightly different number
+        and looked like normal spending. Here each failure gets a state:
+
+          ok          every record parses, the chain verifies, reqs pair up
+          torn        one unreadable line at the tail, costed conservatively
+          unbounded   a torn tail with no finite per-request bound available
+          duplicate   a req reserved or settled twice
+          dangling    a settlement for a request that was never reserved
+          tampered    the chain does not verify at some line
+          corrupt     an unreadable line that is not the tail and not sealed
+
+        `ceiling` is the provable worst case for one request ({"est_in",
+        "est_out", "usd"}). It is only consulted for a torn tail; when it is
+        missing the snapshot tries the largest reservation already in this
+        experiment, labels that bound empirical, and refuses if there is none.
         """
         total = {"calls": 0, "est_in": 0.0, "est_out": 0.0, "usd": 0.0,
                  "in": 0, "out": 0, "cached": 0, "reasoning": 0,
-                 "reserved_calls": 0, "settled_calls": 0, "bad": 0, "torn": 0}
-        if not self.path.exists():
-            return total
-        lines = [ln.strip() for ln in
-                 self.path.read_text(encoding="utf-8",
-                                     errors="replace").splitlines()]
-        lines = [ln for ln in lines if ln]
-        for i, line in enumerate(lines):
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                # A torn line can only be the *tail*: every write is one
-                # complete line followed by fsync, so an append cannot damage an
-                # earlier one. A tail that fails to parse is a request whose
-                # reservation was being written when the process died, so it is
-                # counted as an unmeasured reservation rather than dropped --
-                # dropping it would be the one error direction that loosens the
-                # cap instead of tightening it. Mid-file damage is something
-                # else (a hand edit, an older format): counted separately, not
-                # silently charged.
+                 "reserved_calls": 0, "settled_calls": 0, "uncertain": 0,
+                 "bad": 0, "torn": 0, "legacy": 0}
+        snap = {"totals": total, "state": "ok", "problems": [],
+                "tampered_at": None}
+        recs = self._records()
+        prev = GENESIS
+        reserved: dict[str, int] = {}
+        settled: set[str] = set()
+        biggest = {"est_in": 0.0, "est_out": 0.0, "usd": 0.0}
+        unsealed = 0
+
+        def fail(state, msg):
+            if snap["state"] == "ok":
+                snap["state"] = state
+            snap["problems"].append(msg)
+
+        for i, (rec, bad) in enumerate(recs):
+            if bad:
                 total["bad"] += 1
-                if i == len(lines) - 1:
+                nxt = recs[i + 1][0] if i + 1 < len(recs) else None
+                if nxt is not None and nxt.get("ev") == "seal":
+                    # Already costed by the seal that follows it; the seal's own
+                    # numbers are summed when the loop reaches it. This is the
+                    # difference between "an interrupted write we have priced"
+                    # and "a line nobody understands".
                     total["torn"] += 1
+                    continue
+                if i == len(recs) - 1:
+                    total["torn"] += 1
+                    unsealed += 1
+                    continue
+                fail("corrupt", f"line {i + 1}: unreadable, not at the tail, and "
+                                f"no seal explains it")
                 continue
+
+            chain = rec.get("chain")
+            if chain:
+                want = _chain(prev, {k: v for k, v in rec.items()
+                                     if k != "chain"})
+                if chain != want:
+                    fail("tampered", f"line {i + 1}: the record does not match "
+                                     f"the history it chains to -- the file was "
+                                     f"edited after it was written")
+                    snap["tampered_at"] = i + 1
+                prev = chain
+            else:
+                total["legacy"] += 1     # written before the chain existed
+
             if exp is not None and rec.get("exp") != exp:
                 continue
-            for k in ("calls", "est_in", "est_out", "usd", "in", "out", "cached",
-                      "reasoning"):
+            for k in ("calls", "est_in", "est_out", "usd", "in", "out",
+                      "cached", "reasoning"):
                 total[k] += rec.get(k) or 0
-            if rec.get("ev") == "reserve":
+            ev = rec.get("ev")
+            if ev in ("reserve", "seal", UNCERTAIN):
                 total["reserved_calls"] += int(rec.get("calls") or 1)
-            elif rec.get("ev") == "settle":
+                if ev != "seal":
+                    biggest["est_in"] = max(biggest["est_in"],
+                                            float(rec.get("est_in") or 0))
+                    biggest["est_out"] = max(biggest["est_out"],
+                                             float(rec.get("est_out") or 0))
+                    biggest["usd"] = max(biggest["usd"],
+                                         float(rec.get("usd") or 0))
+                if ev == "reserve" and rec.get("req"):
+                    if rec["req"] in reserved:
+                        fail("duplicate", f"request {rec['req']} was reserved "
+                                          f"twice; one of them may be billed")
+                    reserved[rec["req"]] = 1
+                if ev == UNCERTAIN:
+                    total["uncertain"] += 1
+                elif ev == "seal":
+                    # The seal stands in for the request it prices, so it is an
+                    # uncertain reservation of known cost -- not a measured one.
+                    total["uncertain"] += 1
+            elif ev == "settle":
                 total["settled_calls"] += int(rec.get("n") or 1)
-        return total
+                req = rec.get("req")
+                if req:
+                    if req in settled:
+                        fail("duplicate", f"request {req} was settled twice; the "
+                                          f"second settlement would be charged "
+                                          f"to a request that already reported")
+                    elif req not in reserved:
+                        fail("dangling", f"request {req} was settled but never "
+                                         f"reserved")
+                    settled.add(req)
+
+        # An *unsealed* tail has to be costed here, because the run cannot
+        # proceed with a reservation of unknown size. The bound is either given
+        # (provable: the largest prompt this run can send, plus a full
+        # `max_tokens`) or taken from the largest reservation already in this
+        # experiment (empirical, and labelled as such). A torn line that already
+        # has a seal is *not* charged again -- that is what the seal is for.
+        if unsealed and snap["state"] == "ok":
+            bound = ceiling if ceiling else (biggest if biggest["est_out"] else None)
+            if not bound:
+                fail("unbounded", "the journal ends with an unreadable line and "
+                                  "no request has ever been reserved in this "
+                                  "experiment, so the cut-off request has no "
+                                  "finite upper bound. Repair the journal by hand "
+                                  "or start a new one with --spend-ledger")
+            else:
+                if not ceiling:
+                    fail("torn", "the unreadable tail is costed from the largest "
+                                 "reservation seen in this experiment, which is "
+                                 "an empirical bound, not a provable one")
+                else:
+                    snap["state"] = "torn"
+                total["est_in"] += float(bound.get("est_in") or 0)
+                total["est_out"] += float(bound.get("est_out") or 0)
+                total["usd"] += float(bound.get("usd") or 0)
+                total["calls"] += 1
+                total["reserved_calls"] += 1
+                total["uncertain"] += 1
+                snap["charged"] = {k: float(bound.get(k) or 0)
+                                   for k in ("est_in", "est_out", "usd")}
+        return snap
+
+    def seal_torn(self, exp: str, charge: dict, note: str) -> dict:
+        """Put the cost of an interrupted write on the record, exactly once.
+
+        After this, the unreadable line is no longer ambiguous: it is followed by
+        a record that states what it is being charged. A later reader sums the
+        seal instead of guessing, and a *second* trip through the same bytes
+        cannot charge twice, because the seal is a record like any other.
+        """
+        return self.append({"ev": "seal", "exp": exp, "torn": 1, "calls": 1,
+                            "est_in": charge.get("est_in", 0),
+                            "est_out": charge.get("est_out", 0),
+                            "usd": charge.get("usd", 0), "note": note})
+
+    # -- convenience readers ---------------------------------------------
+    def totals(self, exp: str | None = None) -> dict:
+        """Just the sums. Kept for reports; never use it to authorise a request."""
+        return self.snapshot(exp)["totals"]
 
     def starts(self, model: str) -> list[dict]:
         """Every experiment header, newest last. Used to spot pilot samples."""
-        out = []
-        if not self.path.exists():
-            return out
-        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if rec.get("ev") == "start":
-                out.append(rec)
-        return out
+        return [rec for rec, bad in self._records()
+                if not bad and rec and rec.get("ev") == "start"]
 
     def models(self, exp: str | None = None) -> tuple[list[str], list[str]]:
-        """(requested, served) model ids seen in this experiment's settle lines.
+        """(requested, served) model ids seen in this experiment's settlements.
 
-        Read from disk so a resumed process still knows what answered the part of
-        the experiment that ran before it existed. Two separate lists: the id we
-        asked for is an input to the measurement, the id that answered is an
-        observation, and collapsing them into one "model" field is how a report
-        ends up confirming the name it was configured with.
+        Two separate lists: the id we asked for is an input to the measurement,
+        the id that answered is an observation, and collapsing them into one
+        "model" field is how a report ends up confirming the name it was
+        configured with.
         """
         asked: list[str] = []
         served: list[str] = []
-        if not self.path.exists():
-            return asked, served
-        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
+        for rec, bad in self._records():
+            if bad or not rec:
                 continue
             if exp is not None and rec.get("exp") != exp:
                 continue
@@ -183,17 +359,69 @@ class Journal:
                     served.append(mid)
         return asked, served
 
-    def append(self, rec: dict) -> None:
-        rec = dict(rec)
-        rec["t"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+
+class _ProcLock:
+    """One probe process per journal, enforced by the operating system.
+
+    The failure this prevents: two probes read the same journal, both see the
+    same spent total, and both conclude the whole cap is theirs. Re-reading the
+    journal before each request shrinks that window; it does not close it, and
+    no amount of re-reading makes an append-only counter atomic.
+
+    An OS lock closes it, and -- unlike a lock *file* whose mere existence is the
+    signal -- it has no lifetime problem: the kernel releases the lock when the
+    process dies, so a `kill -9` cannot wedge the next run, and a stale file is
+    harmless because holding it is what matters, not being there.
+
+    This is the honest limit of the design: budget control here is correct for
+    exactly one probe process at a time, and a second one is refused rather than
+    silently sharing a budget it cannot coordinate.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path).with_suffix(Path(path).suffix + ".lock")
+        self.fd: int | None = None
+
+    def acquire(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, (str(os.getpid()) + " ").encode())
+        self.fd = fd
+        return True
+
+    def release(self) -> None:
+        if self.fd is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(self.fd, 0, os.SEEK_SET)
+                msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = None
 
 
 class Ledger:
-    """Counts before it spends, and remembers across processes.
+    """Counts before it spends, and treats the journal as the source of truth.
 
     `calls` is exact. Tokens are a deliberately pessimistic estimate -- every
     call is charged its full `max_tokens` of output -- so the token cap can only
@@ -202,38 +430,30 @@ class Ledger:
     charged; a single combined number could hide a systematic undercount in one
     half behind slack in the other.
 
-    The cap is on the experiment, not on the process: counters start from the
-    journal, so a resumed run has less budget left, not a fresh allowance.
+    `max_usd` is a third, independent cap, and not a conversion of the token one:
+    the same token total is priced two ways at two rates, and the token cap's
+    safety rests on the input estimate, which is a heuristic.
 
-    `max_usd` is a third, independent cap, and it is not a restatement of the
-    token cap. The token cap prices one token at one token; money prices them
-    two different ways at two different rates, so a token cap of 120k is
-    compatible with wildly different bills depending on the input/output split
-    and on whether the provider discounts cached input. Worse, the token cap's
-    safety rests on `est_in` not undercounting -- and the only measurement we
-    have says it is 12% conservative, which is one sample, not a guarantee. An
-    amount is the unit the operator actually agreed to, so it gets its own
-    check, computed from the same worst case (input estimate + full
-    `max_tokens`) and carried across restarts on the same journal.
+    The three caps are all enforced against the journal, not against memory. The
+    numbers in this object are a cache of what the journal says, refreshed before
+    every request; if the journal ever reports *less* than this process wrote,
+    that is a fault and the run stops (`LedgerCorrupt`), because the one thing a
+    budget must never do is quietly gain room.
     """
 
     def __init__(self, max_calls: int, max_tokens: int,
                  journal: Journal | None = None, exp: str = "",
                  reset: bool = False, max_usd: float = 0.0,
-                 price_in: float = 0.0, price_out: float = 0.0):
+                 price_in: float = 0.0, price_out: float = 0.0,
+                 call_ceiling: dict | None = None):
         self.max_calls, self.max_tokens = max_calls, max_tokens
         self.max_usd = float(max_usd or 0.0)
         self.price_in, self.price_out = float(price_in or 0.0), float(
             price_out or 0.0)
         self.journal, self.exp = journal, exp
-        before = journal.totals(exp) if (journal and exp and not reset) else {}
-        self.restored = {"calls": int(before.get("calls") or 0),
-                         "est": float(before.get("est_in") or 0)
-                         + float(before.get("est_out") or 0),
-                         "usd": float(before.get("usd") or 0.0),
-                         "in": int(before.get("in") or 0),
-                         "out": int(before.get("out") or 0),
-                         "torn": int(before.get("torn") or 0)}
+        # A provable worst case for one request, supplied by the caller that
+        # knows the largest prompt it will send. Used only to cost a torn tail.
+        self.ceiling = call_ceiling
         self.calls = 0
         self.est_in = 0.0
         self.est_out = 0.0
@@ -244,65 +464,102 @@ class Ledger:
         self.reasoning = 0
         self.reserved_calls = 0
         self.settled_calls = 0
+        self.uncertain = 0
         self.torn = 0
-        if before:
-            self._absorb(before)
         self.asked: list[str] = []
         self.served: list[str] = []
-        if journal and exp and not reset:
-            self.asked, self.served = journal.models(exp)
         self.stopped: str | None = None
+        self.blocked: str | None = None
+        self.state = "ok"
+        # The journal's own complaints, kept so the *report* can repeat them.
+        # The startup banner says them once, but the report is the artefact that
+        # gets pasted into notes, and a spend figure standing alone invites the
+        # reader to take a floor for a fit.
+        self.problems: list[str] = []
+        self.restored = {"calls": 0, "est": 0.0, "usd": 0.0, "in": 0, "out": 0,
+                         "torn": 0}
 
-    def _absorb(self, t: dict) -> None:
-        """Fold the journal's totals in, never downward.
+        snap = (journal.snapshot(exp, ceiling=call_ceiling)
+                if (journal and exp) else None)
+        if snap:
+            self.state = snap["state"]
+            self.problems = list(snap["problems"])
+            if snap["state"] in ("corrupt", "tampered", "duplicate", "dangling",
+                                 "unbounded"):
+                self.blocked = ("the spend journal cannot be trusted: "
+                                + "; ".join(snap["problems"][:3]))
+            else:
+                t = snap["totals"]
+                self.restored = {"calls": int(t["calls"]),
+                                 "est": float(t["est_in"]) + float(t["est_out"]),
+                                 "usd": float(t["usd"]), "in": int(t["in"]),
+                                 "out": int(t["out"]), "torn": int(t["torn"])}
+                self.torn = int(t["torn"])
+                self.uncertain = int(t["uncertain"])
+                if not reset:
+                    self._apply(t)
+                if journal and exp:
+                    self.asked, self.served = journal.models(exp)
+                # Seal a torn tail once, so the next reader sums a record
+                # instead of re-deriving a guess -- and cannot charge it twice.
+                if snap.get("charged"):
+                    journal.seal_torn(
+                        exp, snap["charged"],
+                        "conservative cost of the unreadable line before it"
+                        + ("" if call_ceiling else
+                           "; bound is the largest reservation in this "
+                           "experiment, i.e. empirical, not provable"))
 
-        `max` per field rather than assignment: while this process runs it is the
-        only writer of its own counters, but it is not the only writer of the
-        file. Taking the larger of memory and disk means a reservation that
-        another process wrote is honoured even if this process had already read
-        the file and moved on.
-
-        A torn tail is a request whose reservation never finished being written.
-        Its size is unknown, so it is counted as a *reservation* and not as
-        tokens: the call cap tightens by one, the token cap does not silently
-        gain room. This is the one place where an unknown has to become a number,
-        and it becomes the smallest number that is certainly safe.
-        """
-        self.calls = max(self.calls, int(t.get("calls") or 0))
-        self.est_in = max(self.est_in, float(t.get("est_in") or 0))
-        self.est_out = max(self.est_out, float(t.get("est_out") or 0))
-        self.est_usd = max(self.est_usd, float(t.get("usd") or 0))
-        self.actual_in = max(self.actual_in, int(t.get("in") or 0))
-        self.actual_out = max(self.actual_out, int(t.get("out") or 0))
-        self.cached = max(self.cached, int(t.get("cached") or 0))
-        self.reasoning = max(self.reasoning, int(t.get("reasoning") or 0))
-        self.torn = max(self.torn, int(t.get("torn") or 0))
-        self.reserved_calls = max(
-            self.reserved_calls,
-            int(t.get("reserved_calls") or 0) + int(t.get("torn") or 0))
-        self.settled_calls = max(self.settled_calls,
-                                 int(t.get("settled_calls") or 0))
+    # -- state ------------------------------------------------------------
+    def _apply(self, t: dict) -> None:
+        """Assign from the journal. Never a `max()`: a cache that can beat disk
+        is a cache that can hide a deleted record."""
+        self.calls = int(t.get("calls") or 0)
+        self.est_in = float(t.get("est_in") or 0)
+        self.est_out = float(t.get("est_out") or 0)
+        self.est_usd = float(t.get("usd") or 0)
+        self.actual_in = int(t.get("in") or 0)
+        self.actual_out = int(t.get("out") or 0)
+        self.cached = int(t.get("cached") or 0)
+        self.reasoning = int(t.get("reasoning") or 0)
+        self.reserved_calls = int(t.get("reserved_calls") or 0)
+        self.settled_calls = int(t.get("settled_calls") or 0)
+        self.uncertain = int(t.get("uncertain") or 0)
+        self.torn = int(t.get("torn") or 0)
 
     def refresh(self) -> None:
-        """Re-read the shared journal before deciding, not just at startup.
+        """Re-read the journal and adopt it, or stop.
 
-        Two probes started against the same experiment read the journal, both
-        see the same spent total, and both conclude the whole cap is theirs --
-        the same failure as a cap that resets per process, reached by a different
-        route. Re-reading inside the guard shrinks that window from one run to
-        one request, and needs no lock: a lock file has a lifetime problem (who
-        removes it after a kill -9) and a stale one can wedge the probe, while an
-        append-only file has neither.
-
-        It is not atomic. Two processes reaching the guard in the same
-        millisecond can each be authorised one request before either reservation
-        lands, so the overshoot is bounded by *one request per concurrent
-        process*, not by zero. The report says so; claiming otherwise would be
-        exactly the kind of guarantee this file exists to avoid making.
+        Disk is the fact. Two things this buys that a `max(memory, disk)` cannot:
+        a record someone edited downward is a *drop*, and a drop is a fault
+        rather than something to paper over with whichever number is larger; and
+        a request reserved by another writer is seen even though this process
+        never counted it.
         """
         if not self.journal or not self.exp:
             return
-        self._absorb(self.journal.totals(self.exp))
+        snap = self.journal.snapshot(self.exp, ceiling=self.ceiling)
+        self.problems = list(snap["problems"])
+        if snap["state"] in ("corrupt", "tampered", "duplicate", "dangling",
+                             "unbounded"):
+            self.blocked = ("the spend journal changed under this run: "
+                            + "; ".join(snap["problems"][:3]))
+            raise LedgerCorrupt(self.blocked)
+        t = snap["totals"]
+        lost = [name for name, mine, theirs in
+                (("calls", self.calls, int(t["calls"])),
+                 ("reserved", self.reserved_calls, int(t["reserved_calls"])),
+                 ("input", self.actual_in, int(t["in"])),
+                 ("output", self.actual_out, int(t["out"])))
+                if theirs < mine]
+        if lost:
+            self.blocked = (f"the journal reports fewer {', '.join(lost)} than "
+                            f"this process wrote -- records are missing or were "
+                            f"rewritten. Refusing to continue: a budget that "
+                            f"loses history is not a cap")
+            raise LedgerCorrupt(self.blocked)
+        self.state = snap["state"]
+        self._apply(t)
 
     @property
     def unsettled(self) -> int:
@@ -317,10 +574,13 @@ class Ledger:
         """Worst-case dollars for one call: the estimate in, the ceiling out."""
         return (pin * self.price_in + pout * self.price_out) / 1e6
 
+    # -- the guard --------------------------------------------------------
     def guard(self, info: dict) -> None:
         if self.stopped:
             raise llm.BudgetExceeded(self.stopped)
-        self.refresh()          # what *every* process has reserved, not just me
+        if self.blocked:
+            raise LedgerCorrupt(self.blocked)
+        self.refresh()
         pin = est_tokens(info["system"]) + est_tokens(info["prompt"])
         pout = float(info["max_tokens"])
         usd = self.price(pin, pout)
@@ -340,24 +600,59 @@ class Ledger:
                             f"to ${usd:.4f} at ${self.price_in}/M in + "
                             f"${self.price_out}/M out")
             raise llm.BudgetExceeded(self.stopped)
-        self.calls += 1
-        self.est_in += pin
-        self.est_out += pout
-        self.est_usd += usd
-        self.reserved_calls += 1
+
+        req = secrets.token_hex(4)
+        rec = {"ev": "reserve", "exp": self.exp, "req": req, "calls": 1,
+               "est_in": pin, "est_out": pout, "usd": usd,
+               "model": info.get("model"), "max_tokens": pout}
         if self.journal:
             # Reserve on disk BEFORE the request leaves: if this process is
             # killed during the call, the next run must still know it happened.
             # `usd` is written as a number rather than recomputed on resume,
             # because the price this call was authorised under is not
             # necessarily the price the next process would assume.
-            self.journal.append({"ev": "reserve", "exp": self.exp, "calls": 1,
-                                 "est_in": pin, "est_out": pout, "usd": usd})
+            self.journal.append(rec)
+        # Memory moves only after the write lands, so the invariant "memory never
+        # exceeds disk" holds between any two statements, and a divergence found
+        # by refresh() means the file lost something.
+        self.calls += 1
+        self.est_in += pin
+        self.est_out += pout
+        self.est_usd += usd
+        self.reserved_calls += 1
+        llm.set_request_id(req)
 
     def charge(self, usage: dict | None) -> None:
+        """Settle calls. One journal record per call, keyed by its request id."""
         if not usage:
             return
-        n = int(usage.get("calls") or 1)
+        rows = list(usage.get("calls_log") or [])
+        n = int(usage.get("calls") or len(rows) or 1)
+        if self.journal:
+            if rows:
+                for r in rows:
+                    ev = {k: r[k] for k in ("requested", "served", "id",
+                                            "finish", "fp", "usage_raw")
+                          if r.get(k) is not None}
+                    self.journal.append(
+                        {"ev": "settle", "exp": self.exp, "req": r.get("req"),
+                         "n": 1, "in": int(r.get("input") or 0),
+                         "out": int(r.get("output") or 0),
+                         "cached": int(r.get("cached") or 0),
+                         "reasoning": int(r.get("reasoning") or 0),
+                         "served": [r["served"]] if r.get("served") else [],
+                         "evidence": [ev] if ev else []})
+            else:
+                # A caller that reports only a total (no per-call rows) cannot be
+                # checked for double settlement, so it is marked as such rather
+                # than given a request id it never had.
+                self.journal.append(
+                    {"ev": "settle", "exp": self.exp, "req": None, "n": n,
+                     "in": int(usage.get("input") or 0),
+                     "out": int(usage.get("output") or 0),
+                     "cached": int(usage.get("cached") or 0),
+                     "reasoning": int(usage.get("reasoning") or 0),
+                     "unattributed": True})
         self.settled_calls += n
         self.actual_in += int(usage.get("input") or 0)
         self.actual_out += int(usage.get("output") or 0)
@@ -366,25 +661,12 @@ class Ledger:
         for mid in (usage.get("served") or []):
             if mid not in self.served:
                 self.served.append(mid)
-        # The per-call rows travel with the settlement: a reconciliation against
-        # a provider's request log needs the response id and the raw `usage`
-        # object, and reconstructing those later from a total is impossible.
-        ev = list(usage.get("evidence") or [])
-        for row in ev:
-            a = row.get("requested")
+        for row in rows or (usage.get("evidence") or []):
+            a, s = row.get("requested"), row.get("served")
             if a and a not in self.asked:
                 self.asked.append(a)
-            s = row.get("served")
             if s and s not in self.served:
                 self.served.append(s)
-        if self.journal:
-            self.journal.append({"ev": "settle", "exp": self.exp, "n": n,
-                                 "in": int(usage.get("input") or 0),
-                                 "out": int(usage.get("output") or 0),
-                                 "cached": int(usage.get("cached") or 0),
-                                 "reasoning": int(usage.get("reasoning") or 0),
-                                 "served": list(usage.get("served") or []),
-                                 "evidence": ev})
 
 
 def est_tokens(s: str) -> float:
@@ -612,6 +894,29 @@ def main() -> int:
                          "whole experiment -- say why, out loud")
     args = ap.parse_args()
 
+    if args.dry_run:
+        # No journal is written, so there is no shared budget to coordinate.
+        return _run(args)
+    lock = _ProcLock(_ledger_path(args))
+    if not lock.acquire():
+        print(f"refusing to start: another probe holds {lock.path}. Two "
+              f"processes would each read the same spent total and each "
+              f"conclude the whole cap is theirs -- the caps here are correct "
+              f"for one process at a time, not for sharing. Wait for it to "
+              f"finish, or point this run at a separate --spend-ledger.")
+        return 3
+    try:
+        return _run(args)
+    finally:
+        lock.release()
+
+
+def _ledger_path(args) -> Path:
+    return Path(args.spend_ledger or os.environ.get("RRSI_CS_SPEND_LEDGER")
+                or (RUNS / "cs" / "probe_spend.jsonl"))
+
+
+def _run(args) -> int:
     if args.max_usd and not (args.price_in or args.price_out):
         print("refusing to start: --max-usd needs --price-in and/or --price-out. "
               "Without a price a dollar figure is a number with no unit, and a "
@@ -679,13 +984,24 @@ def main() -> int:
 
     # ---- pre-flight: the cheapest possible run, before any request ----------
     floor = 0.0
+    peak_in = 0.0
     for tid in ids:
         t = ticket_of(tid)
         brain = MeasuringPolicy(t.session, P.ScriptedPolicy(t.session))
         H.run_episode(t.opening, World(flaky=t.flaky, state=t.state), brain,
                       ScriptedUser(t.clarifications))
         floor += sum(est_tokens(s) + est_tokens(p) for s, p in brain.sent)
+        # The largest single prompt this run can send. A torn journal tail has to
+        # be costed at *some* finite worst case, and this is a provable one: no
+        # request here can be bigger than the biggest prompt the same code path
+        # already produced, plus a full `max_tokens` of output.
+        peak_in = max([peak_in] + [est_tokens(s) + est_tokens(p)
+                                   for s, p in brain.sent])
     floor *= len(arms) * args.k
+    call_ceiling = {"est_in": peak_in,
+                    "est_out": float(getattr(P.LLMPolicy, "max_tokens", 512))}
+    call_ceiling["usd"] = ((call_ceiling["est_in"] * args.price_in
+                            + call_ceiling["est_out"] * args.price_out) / 1e6)
 
     print(f"probe: {len(ids)} tickets x {len(arms)} arms x k={args.k}  "
           f"set={args.set}  brain={'scripted (dry run)' if args.dry_run else 'llm'}")
@@ -736,13 +1052,33 @@ def main() -> int:
     # report a measurement of code that no longer exists.
     exp = _digest([salt, arms[0][1], arms[1][1], args.set, args.k, len(ids)]
                   + sorted(ids))
-    ledger_path = Path(args.spend_ledger or os.environ.get("RRSI_CS_SPEND_LEDGER")
-                       or (RUNS / "cs" / "probe_spend.jsonl"))
+    ledger_path = _ledger_path(args)
     journal = None if args.dry_run else Journal(ledger_path)
     ledger = Ledger(args.max_calls, args.max_tokens, journal=journal, exp=exp,
                     reset=args.reset_spend, max_usd=args.max_usd,
-                    price_in=args.price_in, price_out=args.price_out)
+                    price_in=args.price_in, price_out=args.price_out,
+                    call_ceiling=call_ceiling)
     if not args.dry_run:
+        if ledger.blocked:
+            # Not a budget stop: the journal itself is the problem, and no
+            # number of extra calls fixes it. Exit 3 so a shell script halts.
+            print(f"\nrefusing to start: {ledger.blocked}")
+            print("  nothing was spent. The journal is append-only and "
+                  "hash-chained; if a line was edited by hand, restore it or "
+                  "move the file aside with --spend-ledger.")
+            return 3
+        if ledger.state != "ok":
+            print(f"\n! spend journal state: {ledger.state} -- "
+                  f"{ledger.uncertain} reservation(s) of unknown size are "
+                  f"charged at the worst-case bound below, and are NOT "
+                  f"confirmed spend")
+        if ledger.torn:
+            print(f"  torn: the journal ends with an unreadable line; it is "
+                  f"charged as ~{call_ceiling['est_in']:,.0f} in + "
+                  f"{call_ceiling['est_out']:,.0f} out "
+                  f"({usd(call_ceiling['usd'])}), the largest request this run "
+                  f"could have sent. A `seal` record now states that on the "
+                  f"record, so it cannot be charged twice.")
         if args.reset_spend:
             print(f"\n! --reset-spend: ignoring {ledger.restored['calls']} calls "
                   f"already spent on this experiment. The cap now bounds this "
@@ -819,6 +1155,12 @@ def main() -> int:
         # 0. Charge it, or the last ticket's spend would vanish from the report.
         ledger.charge(getattr(e, "policy_spent", None))
         aborted = f"spend guard: {e}"
+    except LedgerCorrupt as e:
+        # Not a budget stop and not a trial result: the ledger stopped being
+        # trustworthy mid-run. Everything measured so far still counts; nothing
+        # more may be sent.
+        ledger.charge(getattr(e, "policy_spent", None))
+        aborted = f"ledger integrity: {e}"
     except _Abort as e:
         aborted = str(e)
     except Exception as e:                                   # noqa: BLE001
@@ -936,10 +1278,38 @@ def main() -> int:
         print(f"\nbudget scope: experiment {exp}, cap {args.max_calls} calls / "
               f"{args.max_tokens:,} est. tokens"
               + (f" / ${args.max_usd:.4f}" if args.max_usd else ""))
-        print(f"  spent by this experiment: {ledger.calls} calls, est "
-              f"{ledger.est:,.0f} (in {ledger.est_in:,.0f} + out "
+        # What kind of number the next line is. `est` is what the guard charged,
+        # which is the right thing to charge and the wrong thing to call usage:
+        # an uncertain reservation is inside it at the worst case. Saying so here
+        # rather than only in the banner is deliberate -- this block is what gets
+        # copied into a write-up, and "est 12,340" with no qualifier reads as a
+        # measurement.
+        confirmed = max(0, ledger.calls - ledger.uncertain)
+        print(f"  spent by this experiment: {ledger.calls} calls "
+              f"({confirmed} confirmed"
+              + (f", {ledger.uncertain} uncertain"
+                 + (f" -- {ledger.torn} of them from an unreadable line"
+                    if ledger.torn else "") if ledger.uncertain else "")
+              + f"), est {ledger.est:,.0f} (in {ledger.est_in:,.0f} + out "
               f"{ledger.est_out:,.0f})"
               + (f", ${ledger.est_usd:.4f}" if args.max_usd else ""))
+        if ledger.state != "ok" or ledger.problems:
+            print(f"  ledger state: {ledger.state}"
+                  + (f" -- {'; '.join(ledger.problems[:2])}"
+                     + (" ..." if len(ledger.problems) > 2 else "")
+                     if ledger.problems else ""))
+        if ledger.uncertain:
+            # Charged to the cap, never presented as usage. The two numbers are
+            # kept apart on purpose: a reservation is what the guard set aside,
+            # a settlement is what the provider reported, and a report that adds
+            # them into one "tokens used" is the bug this whole journal exists to
+            # make impossible.
+            print(f"    those {ledger.uncertain} call(s) are charged at a "
+                  f"worst-case bound and are NOT confirmed spend: the usage was "
+                  f"never recorded, so the confirmed total is {confirmed} calls "
+                  f"/ in {ledger.actual_in:,} out {ledger.actual_out:,}, and the "
+                  f"real cost sits at or below `est`. Reconcile against the "
+                  f"provider's own usage page before quoting either.")
         if ledger.restored["calls"]:
             print(f"    of which before this process: {ledger.restored['calls']} "
                   f"calls, est {ledger.restored['est']:,.0f} "
