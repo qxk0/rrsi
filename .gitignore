@@ -3,6 +3,12 @@ __pycache__/
 *.pyc
 .venv
 .venvs
+# local credentials -- a key that reaches a remote has to be revoked, so keep
+# them out of the tree by pattern and not by memory
+.env
+.env.*
+*.key
+*.pem
 domains/*/workspaces/
 domains/*/logs/
 domains/*/runs/
