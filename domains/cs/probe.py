@@ -93,9 +93,17 @@ class Journal:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def totals(self, exp: str | None = None) -> dict:
-        """Sum the journal, optionally for one experiment. Never raises."""
+        """Sum the journal, optionally for one experiment. Never raises.
+
+        `reserved_calls` and `settled_calls` are the two halves that matter for
+        an abnormal exit: a request can be reserved and never settled (timeout,
+        crash, a provider that returns no `usage`). Those calls are neither a
+        confirmed bill nor free -- they are spend of unknown size, and the
+        difference between the two counts is the only honest way to say so.
+        """
         total = {"calls": 0, "est_in": 0.0, "est_out": 0.0,
-                 "in": 0, "out": 0, "cached": 0, "reasoning": 0, "bad": 0}
+                 "in": 0, "out": 0, "cached": 0, "reasoning": 0,
+                 "reserved_calls": 0, "settled_calls": 0, "bad": 0}
         if not self.path.exists():
             return total
         for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -109,10 +117,28 @@ class Journal:
                 continue
             if exp is not None and rec.get("exp") != exp:
                 continue
-            for k in total:
-                if k != "bad":
-                    total[k] += rec.get(k) or 0
+            for k in ("calls", "est_in", "est_out", "in", "out", "cached",
+                      "reasoning"):
+                total[k] += rec.get(k) or 0
+            if rec.get("ev") == "reserve":
+                total["reserved_calls"] += int(rec.get("calls") or 1)
+            elif rec.get("ev") == "settle":
+                total["settled_calls"] += int(rec.get("n") or 1)
         return total
+
+    def starts(self, model: str) -> list[dict]:
+        """Every experiment header, newest last. Used to spot pilot samples."""
+        out = []
+        if not self.path.exists():
+            return out
+        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("ev") == "start":
+                out.append(rec)
+        return out
 
     def append(self, rec: dict) -> None:
         rec = dict(rec)
@@ -155,7 +181,14 @@ class Ledger:
         self.actual_out = int(before.get("out") or 0)
         self.cached = int(before.get("cached") or 0)
         self.reasoning = int(before.get("reasoning") or 0)
+        self.reserved_calls = int(before.get("reserved_calls") or 0)
+        self.settled_calls = int(before.get("settled_calls") or 0)
         self.stopped: str | None = None
+
+    @property
+    def unsettled(self) -> int:
+        """Requests that may have been processed but whose usage never arrived."""
+        return max(0, self.reserved_calls - self.settled_calls)
 
     @property
     def est(self) -> float:
@@ -179,6 +212,7 @@ class Ledger:
         self.calls += 1
         self.est_in += pin
         self.est_out += pout
+        self.reserved_calls += 1
         if self.journal:
             # Reserve on disk BEFORE the request leaves: if this process is
             # killed during the call, the next run must still know it happened.
@@ -188,12 +222,14 @@ class Ledger:
     def charge(self, usage: dict | None) -> None:
         if not usage:
             return
+        n = int(usage.get("calls") or 1)
+        self.settled_calls += n
         self.actual_in += int(usage.get("input") or 0)
         self.actual_out += int(usage.get("output") or 0)
         self.cached += int(usage.get("cached") or 0)
         self.reasoning += int(usage.get("reasoning") or 0)
         if self.journal:
-            self.journal.append({"ev": "settle", "exp": self.exp,
+            self.journal.append({"ev": "settle", "exp": self.exp, "n": n,
                                  "in": int(usage.get("input") or 0),
                                  "out": int(usage.get("output") or 0),
                                  "cached": int(usage.get("cached") or 0),
@@ -267,6 +303,33 @@ def _trial_file(run: Run, job: str, tid: str, j: int) -> Path:
     return run.runs / "jobs" / job / tid / f"t{j}.json"
 
 
+def _worktree(run: Run, arm: str, ref: str) -> Path:
+    """A worktree for one (arm, commit), reused in place if it is already there.
+
+    Deliberately never removes and re-creates. `Run.checkout` runs
+    `worktree remove --force` + `rmtree` on its path first, which is wrong for a
+    probe in two ways: it destroys a live checkout on every resume, and two
+    concurrent probes pointed at different models would delete each other's
+    worktrees mid-run. The name is the arm plus the commit, so an existing
+    directory is by construction the right checkout -- there is nothing to
+    refresh.
+
+    A directory that exists but is incomplete (a checkout killed halfway) gets a
+    sibling name instead of being deleted, because deleting is the one thing this
+    function will not do.
+    """
+    base = f"probe_{arm}_{ref[:8]}"
+    for i in range(20):
+        name = base if i == 0 else f"{base}_r{i}"
+        wt = run.wt_root / name
+        if (wt / "domains" / "cs" / "harness" / "__init__.py").exists():
+            return wt
+        if not wt.exists():
+            return run.checkout(name, ref)
+    raise RuntimeError(f"no usable worktree name for {arm}@{ref[:8]} under "
+                       f"{run.wt_root}; {base}* exists but is not a checkout")
+
+
 def arm_stats(domain, run: Run, job: str, ids: list[str], k: int) -> dict:
     recs, missing = [], []
     for tid in ids:
@@ -305,6 +368,27 @@ def arm_stats(domain, run: Run, job: str, ids: list[str], k: int) -> dict:
             "in": tin, "out": tout, "recs": recs}
 
 
+def pilot_samples(journal, exp: str, model: str | None,
+                  ids: list[str]) -> list[str]:
+    """Tickets already measured against this model under a *different* experiment.
+
+    The risk this exists for is not cheating, it is drift: you debug on one
+    ticket, the probe works, and you quietly include that ticket in the formal
+    ten. It is now a slightly different measurement -- you already looked at its
+    failures and the harness is the thing you were looking at -- and nobody says
+    so out loud. Naming it does not remove the bias; it makes the choice visible
+    and lets the gain be reported with and without.
+    """
+    if journal is None or not model:
+        return []
+    seen = set()
+    for rec in journal.starts(model):
+        if rec.get("exp") == exp or rec.get("model") != model:
+            continue
+        seen.update(rec.get("ids") or [])
+    return [t for t in ids if t in seen]
+
+
 def failure_hist(recs) -> dict:
     """Counts *criteria*, not replies.
 
@@ -334,6 +418,9 @@ def main() -> int:
                     help="legacy = the ten hand-written tickets (default)")
     ap.add_argument("--limit", type=int, default=0,
                     help="cap the ticket count, balanced across families")
+    ap.add_argument("--tickets", default=None,
+                    help="comma-separated ticket ids, instead of a whole split. "
+                         "Use this for the one-ticket smoke test")
     ap.add_argument("--k", type=int, default=1, help="trials per ticket")
     ap.add_argument("--max-calls", type=int, default=80,
                     help="hard cap on model calls, checked before each request")
@@ -388,7 +475,17 @@ def main() -> int:
     ids = {"legacy": domain.evolve_ids, "dev": domain.evolve_ids,
            "val": domain.val_ids, "test": domain.heldout_ids,
            "ood": domain.ood_ids}[args.set]()
-    if args.limit:
+    if args.tickets:
+        if args.limit:
+            sys.exit("--tickets and --limit are different ways to choose the "
+                     "same thing; pass one")
+        want = [t.strip() for t in args.tickets.split(",") if t.strip()]
+        unknown = [t for t in want if t not in ids]
+        if unknown:
+            sys.exit(f"not in --set {args.set}: {', '.join(unknown)}\n"
+                     f"available: {', '.join(ids)}")
+        ids = want
+    elif args.limit:
         ids = _pick(ids, args.limit, family_of)
     if not ids:
         sys.exit(f"no tickets for --set {args.set}")
@@ -410,14 +507,21 @@ def main() -> int:
 
     print(f"probe: {len(ids)} tickets x {len(arms)} arms x k={args.k}  "
           f"set={args.set}  brain={'scripted (dry run)' if args.dry_run else 'llm'}")
+    print("search roles: none -- no proposer, analyst, critic or digester runs "
+          "here; the only caller of the model is the frozen agent policy")
     print(f"pre-flight floor: ~{floor:,.0f} input tokens (scripted flow, "
           f"output not counted, so this is a lower bound)")
     print(f"limits: {args.max_calls} calls, {args.max_tokens:,} est. tokens")
+    if len(ids) < 5:
+        print(f"sample: {len(ids)} ticket(s). This is a smoke test of the "
+              f"plumbing -- it cannot estimate an effect, and any difference "
+              f"between the arms on so few cases is not a result.")
     if floor * 3 > args.max_tokens:
         print(f"\nrefusing to start: the floor is within 3x of the token budget "
               f"({floor * 3:,.0f} > {args.max_tokens:,}). Raise --max-tokens or "
               f"lower --limit.")
         return 3
+    model = None
     if not args.dry_run:
         if not args.confirm:
             print("\nrefusing to spend: pass --confirm to run against a real "
@@ -439,11 +543,15 @@ def main() -> int:
     else:
         salt = "dry-run"
 
-    # Identity of the *experiment* (not of one arm or one ticket): the same
-    # tickets, the same model, the same number of trials. The spend journal is
-    # keyed by it, so resuming this experiment has less budget left, while a
-    # genuinely different experiment gets its own allowance.
-    exp = _digest([salt, args.set, args.k, len(ids)] + sorted(ids))
+    # Identity of the *experiment* (not of one arm or one ticket): the same two
+    # harness commits, the same tickets, the same model, the same number of
+    # trials. The spend journal is keyed by it, so resuming has less budget left
+    # while a genuinely different experiment gets its own allowance. The commits
+    # are in the digest for the same reason they are in `generalize.py`'s: a
+    # forward-moved branch must not inherit yesterday's trial files, which would
+    # report a measurement of code that no longer exists.
+    exp = _digest([salt, arms[0][1], arms[1][1], args.set, args.k, len(ids)]
+                  + sorted(ids))
     ledger_path = Path(args.spend_ledger or os.environ.get("RRSI_CS_SPEND_LEDGER")
                        or (RUNS / "cs" / "probe_spend.jsonl"))
     journal = None if args.dry_run else Journal(ledger_path)
@@ -469,7 +577,21 @@ def main() -> int:
                   f"Raise --max-calls / --max-tokens, or pass --reset-spend to "
                   f"authorise more spending.")
             return 3
+        # A header per experiment, so a later run can tell which tickets were
+        # already measured against this model -- and therefore which ones are
+        # pilot samples carried into a formal comparison.
+        if not ledger.restored["calls"] or args.reset_spend:
+            journal.append({"ev": "start", "exp": exp, "ids": list(ids),
+                            "set": args.set, "k": args.k, "model": model,
+                            "reset": bool(args.reset_spend)})
         llm.set_guard(ledger.guard)
+
+    pilots = pilot_samples(journal, exp, model, ids)
+    if pilots:
+        print(f"\npilot sample(s): {', '.join(pilots)} were already measured "
+              f"against {model} in an earlier experiment. Keeping them is a "
+              f"choice, not a default: the gain below is reported both with and "
+              f"without, and neither is 'the' result until you say which.")
 
     out, aborted, reused_n, in_flight = {}, None, 0, None
     try:
@@ -480,7 +602,7 @@ def main() -> int:
             # find yesterday's trial files, report "reused", spend nothing and
             # hand back someone else's numbers.
             job = f"probe_{arm}_{exp}"
-            wt = run.checkout(f"probe_{arm}", ref)
+            wt = _worktree(run, arm, ref)
             print(f"\n[{arm}] {ref[:8]} -> {wt.relative_to(ROOT)}  job={job}")
             for tid in ids:
                 reused = _trial_file(run, job, tid, 0).exists()
@@ -559,28 +681,40 @@ def main() -> int:
         paired, unmeasured = [], []
         for tid in ids:
             x, y = a.get(tid), b.get(tid)
+            tag = "  [pilot]" if tid in pilots else ""
             if x is None or y is None:
                 # Not measured is not a failure. Saying "neither" here would turn
                 # a budget stop into a wrong answer about the model.
                 unmeasured.append(tid)
-                print(f"  {tid:<28} {'not measured'}")
+                print(f"  {tid:<28} not measured{tag}")
                 continue
-            paired.append((x, y))
+            paired.append((tid, x, y))
             mark = {(True, True): "both", (False, False): "neither",
                     (True, False): "H_0 only",
                     (False, True): "H_evo only"}[
                 (bool(x.get("ok")), bool(y.get("ok")))]
             print(f"  {tid:<28} H_0={'ok' if x.get('ok') else '--'} "
-                  f"H_evo={'ok' if y.get('ok') else '--'}  {mark}")
+                  f"H_evo={'ok' if y.get('ok') else '--'}  {mark}{tag}")
 
         if paired:
-            s0 = sum(1 for x, _ in paired if x.get("ok")) / len(paired)
-            s1 = sum(1 for _, y in paired if y.get("ok")) / len(paired)
+            s0 = sum(1 for _, x, _ in paired if x.get("ok")) / len(paired)
+            s1 = sum(1 for _, _, y in paired if y.get("ok")) / len(paired)
             gain = s1 - s0
             tag = (f" (n={len(paired)} paired)" if unmeasured
                    else f" (n={len(paired)})")
             print(f"\npaired gain{tag}: {gain:+.2f}"
                   f"   H_0 {s0:.2f} -> H_evo {s1:.2f}")
+            kept = [(t, x, y) for t, x, y in paired if t not in pilots]
+            if pilots and kept and len(kept) < len(paired):
+                k0 = sum(1 for _, x, _ in kept if x.get("ok")) / len(kept)
+                k1 = sum(1 for _, _, y in kept if y.get("ok")) / len(kept)
+                print(f"paired gain excluding {len(paired) - len(kept)} pilot "
+                      f"sample(s) (n={len(kept)}): {k1 - k0:+.2f}"
+                      f"   H_0 {k0:.2f} -> H_evo {k1:.2f}")
+                print("  both numbers are honest and they answer different "
+                      "questions: one is 'this harness on these tickets', the "
+                      "other is 'this harness on tickets whose failures were not "
+                      "already inspected'. Pick one and say which.")
             if unmeasured:
                 print(f"  ! {len(unmeasured)} of {len(ids)} tickets were not "
                       f"measured in both arms, so this is a partial comparison "
@@ -631,6 +765,17 @@ def main() -> int:
         if orphan_in or orphan_out:
             print(f"  plus an interrupted trial: in {orphan_in:,} out "
                   f"{orphan_out:,}  (nothing was written for it)")
+        if ledger.unsettled:
+            # A reserve whose usage never came back: the provider may have run it
+            # (a client-side timeout is not a server-side cancellation). It is
+            # not a confirmed bill and it is not free, so it is reported as a
+            # third quantity instead of being folded into either.
+            print(f"  {ledger.unsettled} reservation(s) with no usage returned: "
+                  f"charged est {ledger.unsettled * args.max_tokens:,} tokens at "
+                  f"most (worst case), usage unknown")
+            print("    these may have been processed server-side even though the "
+                  "client saw a timeout; check the provider's request log before "
+                  "trusting any per-ticket average")
 
         # The provider's number, not ours. Two things it can tell us that the
         # guard cannot: whether the input estimator is optimistic (which would

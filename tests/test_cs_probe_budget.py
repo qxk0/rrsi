@@ -716,6 +716,227 @@ def test_usage_caliber_fields_reach_the_report():
               "cached" not in u and "reasoning" not in u, str(u))
 
 
+def test_a_failed_attempt_still_consumes_the_cap():
+    """The cap counts *requests*, not successes.
+
+    A 429 is the cheapest way to make a request fail expensively: the client's
+    retry budget is one attempt, but the provider still received the call (and,
+    on a timeout, may still be executing it). So the failure must be charged, and
+    it must leave a reservation on disk with no usage behind it -- not a zero.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_fail_"))
+    ledger_path = tmp / "s.jsonl"
+    try:
+        with serving([(429, {"error": "rate limited"})] * 6) as srv, \
+             env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                 RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+            led = probe.Ledger(1, 10 ** 9, journal=probe.Journal(ledger_path),
+                               exp="failA")
+            llm.set_guard(led.guard)
+            try:
+                try:
+                    _act()
+                    raised = None
+                except Exception as e:                        # noqa: BLE001
+                    raised = e
+                second = None
+                try:
+                    _act()
+                except llm.BudgetExceeded as e:
+                    second = e
+            finally:
+                llm.set_guard(None)
+            check("cap: the failed request is charged", led.calls == 1,
+                  str(led.calls))
+            check("cap: one request left the process", len(srv.seen) == 1,
+                  str(len(srv.seen)))
+            check("cap: a failure does not buy a retry slot",
+                  isinstance(second, llm.BudgetExceeded), str(second))
+            check("cap: and the second attempt sent nothing",
+                  len(srv.seen) == 1, str(len(srv.seen)))
+            check("reserve: it left a reservation with no usage behind it",
+                  led.unsettled == 1, str(led.unsettled))
+
+            tot = probe.Journal(ledger_path).totals("failA")
+            check("reserve: the journal separates the two events",
+                  tot["reserved_calls"] == 1 and tot["settled_calls"] == 0,
+                  str(tot))
+            check("reserve: the estimate is charged even without usage",
+                  tot["est_in"] > 0 and tot["in"] == 0, str(tot))
+
+            # A fresh process must treat that reservation as *possible* spend:
+            # not a confirmed bill, and not zero.
+            led2 = probe.Ledger(1, 10 ** 9,
+                                journal=probe.Journal(ledger_path), exp="failA")
+            check("reserve: a restart counts it against the cap",
+                  led2.calls == 1 and led2.restored["est"] > 0, str(led2.calls))
+            check("reserve: but does not claim it was billed",
+                  led2.actual_in == 0 and led2.unsettled == 1, str(led2.unsettled))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_the_search_roles_are_never_called():
+    """This probe must not be able to start the evolution loop by accident.
+
+    It imports `Run` for git worktrees, and `Run` owns `round()`. If anything ever
+    routed through the proposer/analyst/critic, a "budget-capped probe" would be
+    billing a search. Rebinding the four roles to a bomb is cheaper than reading
+    the call graph.
+    """
+    from rrsi import analyst, critic, digester, propose
+    mods = (propose, analyst, digester, critic)
+    saved = {m: m.generate for m in mods}
+
+    def bomb(*a, **k):
+        raise AssertionError("a search role was called during the probe")
+
+    tmp = Path(tempfile.mkdtemp(prefix="probe_roles_"))
+    try:
+        for m in mods:
+            m.generate = bomb
+        with serving([_ok(json.dumps({"final": "订单 O1001 已签收。"}))] * 4) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x",
+                     RRSI_SEARCH_MODEL=f"roles-{os.getpid()}"):
+                code, out = _run_probe(["--tickets", "cs-order-status",
+                                        "--confirm", "--max-calls", "6",
+                                        "--max-tokens", "60000",
+                                        "--spend-ledger", str(tmp / "s.jsonl")])
+        check("roles: the probe never calls proposer/analyst/critic/digester",
+              code == 0, f"exit={code}\n{out[-300:]}")
+        check("roles: only the agent's own decisions were billed",
+              len(srv.seen) == 2, str(len(srv.seen)))
+        check("roles: and the run says so up front", "search roles: none" in out)
+    finally:
+        for m, g in saved.items():
+            m.generate = g
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_one_ticket_is_a_valid_smoke_run():
+    """`--tickets` is how the first paid run stays tiny: one ticket, both arms,
+    two requests, and a warning that one ticket is not an effect size."""
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("smoke: skipped (run `python3 domains/cs/run_demo.py` first)", True)
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="probe_smoke_"))
+    try:
+        with serving([_ok(json.dumps({"final": "订单 O1001 已签收。"}))] * 4) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x",
+                     RRSI_SEARCH_MODEL=f"smoke-{os.getpid()}"):
+                code, out = _run_probe(["--tickets", "cs-order-status",
+                                        "--confirm", "--max-calls", "6",
+                                        "--max-tokens", "60000",
+                                        "--spend-ledger", str(tmp / "s.jsonl")])
+        check("smoke: one ticket per arm, two requests", len(srv.seen) == 2,
+              str(len(srv.seen)))
+        check("smoke: exits 0", code == 0, f"exit={code}")
+        check("smoke: it refuses to call this a result",
+              "cannot estimate an effect" in out, out[:600])
+        check("smoke: only that ticket appears", "cs-order-clarify" not in out)
+
+        bad = Path(tempfile.mkdtemp(prefix="probe_bad_"))
+        try:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL="http://127.0.0.1:1/v1",
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+                try:
+                    _run_probe(["--tickets", "cs-nope", "--confirm",
+                                "--spend-ledger", str(bad / "s.jsonl")])
+                    raised = None
+                except SystemExit as e:
+                    raised = str(e)
+            check("smoke: an unknown ticket id is refused by name",
+                  raised and "cs-nope" in raised, str(raised)[:80])
+        finally:
+            shutil.rmtree(bad, ignore_errors=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_pilot_sample_is_named_in_the_formal_comparison():
+    """Debug on one ticket, then include it in the formal set: the report has to
+    say so and give the gain both ways, or the choice is made invisibly."""
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("pilot: skipped (run `python3 domains/cs/run_demo.py` first)", True)
+        return
+    tmp = Path(tempfile.mkdtemp(prefix="probe_pilot_"))
+    ledger = str(tmp / "s.jsonl")
+    tag = f"pilot-{os.getpid()}-{int(time.time()) % 100000}"
+    reply = _ok(json.dumps({"final": "订单 O1001 当前状态：已签收。"}))
+    try:
+        with serving([reply] * 12) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+                c1, o1 = _run_probe(["--tickets", "cs-order-status", "--confirm",
+                                     "--max-calls", "6", "--max-tokens", "60000",
+                                     "--spend-ledger", ledger])
+                check("pilot: the smoke run does not flag itself",
+                      "pilot sample(s)" not in o1, o1[-200:])
+                c2, o2 = _run_probe(["--tickets",
+                                     "cs-order-status,cs-refund-happy",
+                                     "--confirm", "--max-calls", "10",
+                                     "--max-tokens", "60000",
+                                     "--spend-ledger", ledger])
+        check("pilot: the formal run still completes", c2 == 0, f"exit={c2}")
+        check("pilot: the reused ticket is named as a pilot sample",
+              "[pilot]" in o2, o2[-600:])
+        check("pilot: it offers the gain without the pilot sample",
+              "excluding 1 pilot sample" in o2, o2[-600:])
+        check("pilot: and says the two numbers answer different questions",
+              "different questions" in o2)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_moved_branch_does_not_reuse_old_trials():
+    """Trial files are cached by job name, so the name has to contain the two
+    commits being compared. If it does not, moving `evolve/cs` forward silently
+    reuses yesterday's measurements and reports code that no longer exists --
+    the same aliasing bug `generalize.py` had."""
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("aliasing: skipped (run `python3 domains/cs/run_demo.py` first)",
+              True)
+        return
+    from rrsi import gitops as G
+    head = G.git(ROOT, "rev-parse", "HEAD").stdout.strip()
+    real_run = probe.Run
+
+    class Moved(real_run):                     # a frontier whose champion moved
+        def frontier(self):
+            fr = json.loads(json.dumps(super().frontier()))
+            fr["incumbent"]["commit"] = head
+            return fr
+
+    tmp = Path(tempfile.mkdtemp(prefix="probe_alias_"))
+    reply = _ok(json.dumps({"final": "订单 O1001 已签收。"}))
+    argv = ["--tickets", "cs-order-status", "--confirm", "--max-calls", "8",
+            "--max-tokens", "60000", "--spend-ledger", str(tmp / "s.jsonl")]
+    tag = f"alias-{os.getpid()}-{int(time.time()) % 100000}"
+    try:
+        with serving([reply] * 8) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+                probe.Run = real_run
+                c1, o1 = _run_probe(argv)
+                n1 = len(srv.seen)
+                probe.Run = Moved
+                try:
+                    c2, o2 = _run_probe(argv)
+                finally:
+                    probe.Run = real_run
+                n2 = len(srv.seen) - n1
+        check("aliasing: the first run measures both arms", n1 == 2, str(n1))
+        check("aliasing: a different champion is measured again, not reused",
+              n2 == 2, str(n2))
+        check("aliasing: and the second run does not claim reuse",
+              "reused" not in o2, o2[-300:])
+    finally:
+        probe.Run = real_run
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_no_network_was_needed():
     check("offline: no RRSI_* variables survive the tests",
           not [k for k in os.environ if k.startswith("RRSI_")])
@@ -734,10 +955,15 @@ def main() -> int:
                test_a_spend_stop_does_not_become_a_zero_trial,
                test_the_token_cap_counts_input_and_output_together,
                test_the_journal_restores_spend_across_processes,
+               test_a_failed_attempt_still_consumes_the_cap,
+               test_the_search_roles_are_never_called,
                test_an_arm_that_never_ran_is_not_a_zero,
                test_the_entry_point_refuses_before_it_spends,
                test_a_restarted_run_cannot_buy_a_second_budget,
                test_a_dry_run_measures_the_pipeline_for_free,
+               test_one_ticket_is_a_valid_smoke_run,
+               test_a_pilot_sample_is_named_in_the_formal_comparison,
+               test_a_moved_branch_does_not_reuse_old_trials,
                test_the_paid_path_runs_end_to_end_against_a_local_endpoint,
                test_usage_caliber_fields_reach_the_report,
                test_no_network_was_needed):

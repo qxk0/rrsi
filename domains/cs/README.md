@@ -225,7 +225,7 @@ reconcile against the provider's usage page.
 `tests/test_cs_probe_budget.py` proves the properties that could each look right
 and still spend money — nothing is sent, nothing is retried, nothing is recorded
 as a trial, and no restart resets the budget — by counting HTTP requests on a
-fake endpoint (80 checks, offline).
+fake endpoint (105 checks, offline).
 
 The ten hand-written tickets are a **smoke test of the plumbing**, not an effect
 size. If the two arms tie, the result is not "the harness is useless": the
@@ -234,6 +234,42 @@ whether the failures moved (more decisions, fewer forbidden actions) without
 crossing the pass line. Only after the probe runs clean should the independent
 `test` split be measured — and `H_evo` must not be edited against `test`
 afterwards, or the number is a training score.
+
+### The first paid run, in three steps
+
+Do not start with ten tickets. The first thing you want is not a score, it is
+evidence that the plumbing survives a real endpoint and that the bill matches.
+
+```bash
+# 0. config only -- prints backend, model and endpoints, spends nothing
+python3 -m rrsi.llm
+
+# 1. one ticket, both arms, two requests (the smoke test)
+python3 domains/cs/probe.py --tickets cs-order-status --confirm \
+        --max-calls 6 --max-tokens 40000
+
+# 2. the paired probe, only after step 1 reconciles with the provider's page
+python3 domains/cs/probe.py --limit 10 --confirm --max-calls 40 \
+        --max-tokens 200000 --price-in <in> --price-out <out>
+```
+
+Step 1 answers three questions that step 2 cannot answer cheaply: does the model
+speak the action protocol at all, does `usage` come back, and does the number in
+the report match the provider's usage page. If it does not, the difference is
+either a missing cache/reasoning breakdown or a tokenizer that the estimator
+does not model — both are printed, neither is guessed.
+
+**The ticket you debug on is a pilot sample.** If `cs-order-status` is used in
+step 1 and then included in the formal ten, the probe names it (`[pilot]`) and
+reports the paired gain both with and without it. That does not remove the bias —
+you have already looked at that ticket's failures — it makes the choice explicit
+instead of invisible. Pick one of the two numbers and say which.
+
+`--max-calls` is the cap to trust: it counts *requests*, including the ones that
+failed. A 429 or a timeout still consumed a call, and on a timeout the provider
+may have executed it. `--max-tokens` is a heuristic estimate and is documented as
+such; the report prints how far it drifts from the provider's own count and warns
+when it undercounts.
 
 ## The evolvable object
 

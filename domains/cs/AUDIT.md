@@ -196,7 +196,7 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 80 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 105 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the
@@ -276,6 +276,40 @@ through when a provider reports them (`cached`, `reasoning`) and absent when it
 does not — absent is not zero, and defaulting it to zero would claim a cache was
 checked and missed. None of it is an invoice: the probe says so in the report,
 and the only reconciliation that counts is the provider's own usage page.
+
+### Reserve is not settle, and a failure is not a discount
+
+The journal records two events per request, and the gap between them is a real
+state rather than a bookkeeping detail:
+
+* `reserve` — written and flushed **before** the request goes out. It means "this
+  may have reached the provider";
+* `settle` — written when `usage` comes back. It means "the provider told us what
+  it cost".
+
+A timeout, a crash, or a provider that returns no `usage` leaves a reserve with
+no settle. That call is neither a confirmed bill nor free: the provider may have
+executed it (a client-side timeout is not a cancellation). So it is counted
+against the cap at its estimate, reported as a separate quantity
+(`N reservation(s) with no usage returned`), and never averaged into a
+per-ticket cost as if it were zero. `tests/test_cs_probe_budget.py` asserts all
+three: the failed attempt is charged, the journal separates the two events, and
+a restart counts the reservation without claiming it was billed.
+
+The same logic is why `--max-calls` counts *requests* rather than successes. It
+is the one cap that is exact: it does not depend on a tokenizer, a heuristic, or
+a provider's reporting, and a 429 cannot buy a retry slot because `retries=1`.
+
+### A probe must not delete the thing it is measuring from
+
+`Run.checkout` reuses one fixed worktree path per candidate and calls
+`worktree remove --force` + `rmtree` before re-adding it. For the search loop that
+is fine -- one candidate, one round. For the probe it is not: a resume would
+destroy and rebuild a live checkout, and two probes aimed at different models
+would delete each other's worktrees mid-run. `probe._worktree` therefore keys the
+path on (arm, commit) and reuses it in place, and it never deletes: an incomplete
+directory gets a sibling name instead. The probe's only writes under `runs/` are
+trial files and the spend journal.
 
 ## What this audit does not tell you
 
