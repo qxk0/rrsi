@@ -134,7 +134,7 @@ python3 tests/test_llm_backend.py    # offline tests, no key needed
 Every instance follows the same shape:
 
 ```bash
-python3 rrsi.py --domain <coding|workspace|eng> smoke     # liveness: compile, construct, a couple of tasks
+python3 rrsi.py --domain <coding|workspace|eng|cs> smoke # liveness: compile, construct, a couple of tasks
 python3 rrsi.py --domain <name> baseline                   # Evaluate(H_0), seed runs/<name>/frontier.json
 python3 rrsi.py --domain <name> run                        # rounds 0..T-1, resumable; touch runs/<name>/STOP to stop
 python3 rrsi.py --domain <name> status
@@ -147,6 +147,11 @@ Please refer to the specific document for the instance you want to run for its e
 - [`domains/coding`](domains/coding/README.md): Terminal-Bench 2.1, then SWE-bench Verified
 - [`domains/workspace`](domains/workspace/README.md): Harvey LAB, then JobBench, GDPval and APEX-Agents
 - [`domains/eng`](domains/eng/README.md): EngDesign, then EngDesign v1 and Frontier-Eng
+
+Two instances run offline with no benchmark download and no API key:
+
+- [`domains/cs`](domains/cs/README.md): a multi-tool customer-service agent over a simulated order / refund / membership / knowledge-base backend. Ten tickets, four eval metrics (任务成功率, 错误工具调用率, 平均交互轮数, 成本) and two non-compensatory guards. `python3 domains/cs/run_demo.py`
+- [`domains/mock`](domains/mock/README.md): eight toy arithmetic tasks, the smallest thing that drives the whole loop. `python3 domains/mock/run_demo.py`
 
 The short version of each:
 
@@ -210,22 +215,29 @@ never reads a trajectory format or a benchmark directory itself.
 python3 -m pytest tests            # or: python3 tests/test_core.py
 ```
 
-### Offline end-to-end check
+### Offline end-to-end checks
 
-`domains/mock` is a self-contained instance that runs one `baseline` and two full
-rounds of Algorithm 1 + Algorithm 2 with no API key, no container and no
-benchmark download. It exercises the real machinery — git worktrees per
-candidate, the critic screen, resume-safe trial files, the noise-adjusted floor,
-the cost rule, history attribution, fast-forwarding `evolve/<domain>` — with the
-model roles scripted by `domains/mock/fake_llm.py`.
+Two self-contained instances run one `baseline` and several full rounds of
+Algorithm 1 + Algorithm 2 with no API key, no container and no benchmark
+download. They exercise the real machinery — git worktrees per candidate, the
+critic screen, resume-safe trial files, the noise-adjusted floor, the cost rule,
+history attribution, fast-forwarding `evolve/<domain>` — with the model roles
+scripted by each instance's `fake_llm.py`.
 
 ```bash
 python3 domains/mock/run_demo.py            # ~10s, ends in PASS
-python3 rrsi.py --domain mock status        # inspect the frontier it produced
+python3 domains/cs/run_demo.py              # ~20s, ends in PASS
+python3 rrsi.py --domain cs status          # inspect the frontier it produced
 ```
 
-It validates plumbing, not the paper's results. See
-[`domains/mock/README.md`](domains/mock/README.md) for what each round
+`domains/mock` is the smallest possible surface: eight arithmetic tasks, so that a
+failure can only be about the loop. `domains/cs` is the realistic one: a frozen
+policy driving an evolvable control loop over a stateful backend, scored on
+success rate, wrong-tool rate, turns and cost simultaneously.
+
+Neither validates the paper's results. See
+[`domains/mock/README.md`](domains/mock/README.md) and
+[`domains/cs/README.md`](domains/cs/README.md) for what each round
 demonstrates and which artifact each of the seven steps leaves behind.
 
 ## 🙏 Acknowledgements

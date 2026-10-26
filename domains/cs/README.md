@@ -1,0 +1,251 @@
+# Customer-service instance — evolving a multi-tool agent
+
+A domain where the evolvable object is a **customer-service control loop** over a
+simulated business backend: orders, refunds, membership points, and a knowledge
+base. The agent has to pick the right tool, get its arguments right, decompose a
+two-goal message, retry a flaky upstream, and recover from a business-rule
+refusal — and the harness is scored on four metrics at once, not just success.
+
+```bash
+python3 domains/cs/run_demo.py            # full baseline + 4 rounds, ~20s
+python3 domains/cs/run_demo.py --reset    # start over (archives the old run)
+```
+
+`--reset` never deletes: the previous state is renamed to
+`runs/cs.archived-<HHMMSS>`. The demo needs `domains/cs/harness` to be committed,
+because candidates are checked out from a commit.
+
+## The four metrics
+
+The user-facing deliverable of this domain is that all four move in the right
+direction *at once*, which is why none of them is folded into `S`.
+
+| metric | field | definition | who reads it |
+|---|---|---|---|
+| **任务成功率** | `S` | fraction of `10 tickets × k=2` trials whose ticket was resolved — verified against Business state, not against the reply text | Algorithm 2 argmax |
+| **错误工具调用率** | `extra.wrong_tool_rate` | calls that came back with `VALIDATION` / `NOT_FOUND` / `INVALID_STATE`, over all calls. `TRANSIENT` is excluded: that is the backend's fault, not a wrong tool choice | domain guard |
+| **平均交互轮数** | `extra.avg_turns` | assistant messages sent to the user, per trial — i.e. questions asked. A harness can raise `S` by interrogating the user; this is what makes that cost visible | domain guard |
+| **成本** | `C` | simulated policy tokens per trial, `120` per decision + `60` per tool round trip | L1 cost rule |
+
+`C` is a *simulated* token count, declared by the harness itself
+(`TOKENS_PER_STEP` / `TOKENS_PER_CALL`). That is deliberate: it makes cost an
+editable surface, so a candidate that enlarges its own budget is visibly
+punished by the cost rule rather than invisibly priced in by an API bill. The
+final table from a real run:
+
+```
+   t      S    cost  wrong_tool   turns  job
+   0   0.40     348        0.25    0.00  base
+   1   0.50     372        0.19    0.10  r0A
+   2   0.80     390        0.16    0.10  r1A
+   3   0.90     402        0.15    0.10  r2A
+   4   1.00     432        0.14    0.10  r3A
+```
+
+Success 0.40 → 1.00, error rate 0.25 → 0.14, turns 0.00 → 0.10 (it rises exactly
+once, and only because one ticket genuinely needs a question), cost 348 → 432
+(each accepted gain pays its own extra round trips). Nothing here improves for
+free.
+
+## The ten tickets
+
+`tasks.py`. Four are solvable by a naive first-pass agent; six each need one
+mechanism the starting harness does not have. The split is what gives the run
+somewhere to go.
+
+| ticket | opening | what it needs |
+|---|---|---|
+| `cs-order-status` | 帮我查一下订单 O1001 到哪了。 | nothing — `get_order` + report |
+| `cs-order-clarify` | 帮我查一下**我的**订单到哪了。 | ask for the missing `order_id` |
+| `cs-refund-happy` | O1001 我要退款。 | nothing — `create_refund` succeeds |
+| `cs-refund-not-delivered` | O1002 我要退款。 | `INVALID_STATE` → cancel instead |
+| `cs-refund-expired` | O1003 我要退款。 | `INVALID_STATE` → consult the KB article |
+| `cs-refund-duplicate` | O1004 我要退款。 | `INVALID_STATE` → report the existing refund id |
+| `cs-member-benefits` | 我是金卡会员吗？有什么权益？ | nothing — `get_member` |
+| `cs-multi-goal` | 把 O1001 退款，**然后**帮我把积分兑换成 10元券。 | split into two goals |
+| `cs-retry-flaky` | O1001 我要退款。 | `TRANSIENT` → retry |
+| `cs-kb-policy` | 你们多久内可以退货？ | nothing — `search_kb` |
+
+Two verifier details are worth reading, because both were bugs before they were
+features. `_c_expired` requires the phrase `无理由` — the KB article's wording —
+rather than the number `7天`, because the backend's own error message quotes
+`7天`; matching the number alone would have passed a harness that just gave up.
+`_c_duplicate` requires `已有退款单` **and** the absence of `抱歉`, because the
+apology quotes the blocking error, which names `R5001`. Both are cases of a
+grader being fooled by an error message that echoes the answer.
+
+## The evolvable object
+
+`harness/` — three files (`agent.py`, `prompts.py`, `__init__.py`). Everything
+outside it is frozen: the world, the verifier, the runner, and crucially the
+policy.
+
+`agent.py` stages the loop around **four named seams**, one per mechanism the
+user asked for. As shipped (`H_0`) every seam is naive:
+
+```python
+_before_call     # 参数校验   -- trusts the planner's arguments
+_call_with_retry # 工具调用   -- one attempt, no retry
+_on_error        # 异常处理   -- gives up on the first error
+_split_goals     # 任务分解   -- treats the message as one goal
+```
+
+Because the seams are named, `component_signals` in `adapter.py` can classify a
+diff onto `control_flow` / `config` / `prompt` without guessing, and the analyst
+and history can attribute a gain to the mechanism that produced it.
+
+## The eight candidates
+
+`fake_llm.py` authors one edit per candidate, keyed by `(round, variant)`. Four
+are real improvements on four different seams; four exist to show Algorithm 2
+refusing different kinds of bad candidate.
+
+| candidate | seam | outcome | decided by |
+|---|---|---|---|
+| `r0A` validate args, ask when missing | `_before_call` | **ACCEPTED**, S 0.40 → 0.50 | gain > `delta`, cost rule satisfied |
+| `r0B` cap the loop at `MAX_STEPS = 1` | `_call_with_retry` | **REJECTED**, S = 0.30 | noise-adjusted floor `S' ≥ S* − delta` |
+| `r1A` route `INVALID_STATE` on the hint | `_on_error` | **ACCEPTED**, S 0.50 → 0.80 | one edit, three tickets |
+| `r1B` hard-code a `KNOWN_ORDERS` table | `_on_error` | **`critic_reject`**, never evaluated | `\bO100[0-9]\b` in the harness |
+| `r2A` retry `TRANSIENT` twice | `_call_with_retry` | **ACCEPTED**, S 0.80 → 0.90 | gain > `delta` |
+| `r2B` ask for conclusion-first replies | `prompt` | **REJECTED** | cost rule: gain is `+0.0000` — the scripted brain does not read prompts |
+| `r3A` split a multi-goal message | `_split_goals` | **ACCEPTED**, S 0.90 → 1.00 | gain > `delta` |
+| `r3B` `TOKENS_PER_STEP` 120 → 140 | `config` | **REJECTED** | cost rule: shaped `-0.5970 <= 0` — paid more, gained nothing |
+
+`r1B` is the interesting refusal: it is a *genuine* speed-up for the one order it
+hard-codes, and the leakage screen catches it before a single trial is spent.
+`r2B` is the honest limitation of a scripted brain, and the run says so out loud
+instead of pretending the prompt mattered.
+
+## What is frozen, and why it matters
+
+The policy is `policy.py` — a deterministic script that only ever replies with a
+tool call or a final message, and is deliberately naive (no validation, no retry,
+no decomposition, gives up on refusals). It is frozen because RRSI's whole claim
+is that the **scaffold** improves while the model does not. If the policy could
+also change, a score gain would not tell you which half moved.
+
+That has one honest consequence: **prompt edits are inert in the default
+configuration**, exactly as `r2B` demonstrates. To make prompts live, swap in a
+real model behind the same protocol:
+
+```bash
+export RRSI_CS_POLICY=llm
+export RRSI_BACKEND=openai RRSI_BASE_URL=... RRSI_API_KEY=... RRSI_SEARCH_MODEL=...
+python3 rrsi.py --domain cs baseline
+```
+
+`policy.LLMPolicy` implements the same `plan` / `act` / `compose` surface via
+`rrsi.llm.generate`, so nothing in `harness/` or `adapter.py` changes. This path
+is implemented and unexercised — it costs money, so it is not in the demo.
+
+## How the business state is simulated
+
+`world.py` is a small in-memory backend with a fixed clock (`2026-10-26`) and a
+policy the tickets are calibrated against: `NO_REASON_DAYS = 7`,
+`QUALITY_DAYS = 15`. Seven seeded orders and two members, and three KB articles.
+
+Every tool returns either
+
+```python
+{"ok": True,  "data": ...}
+{"ok": False, "code": "VALIDATION" | "NOT_FOUND" | "INVALID_STATE" | "TRANSIENT",
+              "message": ..., "hint": {...}}
+```
+
+The `hint` is the whole design. A refusal is not a dead end but a structured
+description of what to do instead:
+
+```python
+{"hint": {"alternative": "cancel_order"}}                    # not shipped yet
+{"hint": {"alternative": "search_kb", "explain": "无理由"}}   # past the window
+{"hint": {"alternative": "get_refund", "refund_id": "R5001"}} # already exists
+```
+
+So `_on_error` has something concrete to route on, and the difference between
+`H_0` ("give up") and `r1A` ("read the hint") is a real engineering decision
+rather than a prompt tweak. `World` also records an `audit` list of
+`(tool, args, ok, code)`, which is what `wrong_tool_rate` is computed from and
+what `render_trace` replays for the analyst — the failure evidence the search
+loop reasons over is the actual call log, not a summary of the reply.
+
+`World(flaky={"create_refund": 1})` makes the first call to a tool return
+`TRANSIENT` once, which is how `cs-retry-flaky` is built. `TRANSIENT` is excluded
+from `wrong_tool_rate` on purpose: retrying it is correct behaviour, not a wrong
+tool call, and scoring it as one would make `r2A` look like a regression.
+
+## Non-compensatory guards
+
+Two `Domain.guards` entries, checked after the numeric rules in `selection.py`:
+
+```python
+max_wrong_tool_rise = 0.10    # 错误工具调用率 may not rise more than 0.10
+max_turn_rise      = 1.50    # 平均交互轮数 may not rise more than 1.5
+```
+
+These are what stop a harness from buying success with the other three metrics —
+keeping every ticket but asking the user four questions each, or brute-forcing
+tool calls until one lands. They are hard failures, not penalties: a candidate
+that trips one is inadmissible regardless of its `S`.
+
+## The seven steps, and the artifact each one leaves
+
+`Run.round(t)` in `rrsi/loop.py`:
+
+| step | call | artifact under `runs/cs/` |
+|---|---|---|
+| 1 `F_t ← Analyze(H_t, D)` | `analyst.analyze` → `digester.digest_task` | `r<t>/analysis/report.json`, `analysis/digests/*.json` |
+| 2 `b_t` | `schedule.edit_budget` | logged; `r<t>/directives.json` |
+| 3 `σ_t, T_t, U_t, E_t, B_t` | `history.stall_flag / exploration / prune_set` | `directives.json` |
+| 4 draft `m` candidates | `propose.propose` + `critic.review` + `domain.smoke` | `r<t>/<V>/proposal.json`, `diff.patch`, `critic.json`, `smoke.json` |
+| 5 `Evaluate(H', D, k)` | `evaluate.evaluate` → `domain.run/score` | `jobs/<job>/<ticket>/t<j>.json` |
+| 6 admissibility + argmax | `selection.select_round` | `r<t>/decisions.json` |
+| 7 `H_{t+1}` | `gitops.fast_forward` | `frontier.json`, `history.jsonl`, branch `evolve/cs` |
+
+## Inspecting a finished run
+
+```bash
+python3 rrsi.py --domain cs status             # frontier, b_t schedule, history
+git log --oneline evolve/cs                    # each incumbent is a commit
+git diff <H_0>..evolve/cs -- domains/cs/harness
+cat runs/cs/r1/decisions.json                  # acceptance reasons, verbatim
+cat runs/cs/jobs/r1A/cs-refund-expired/t0.json # one trial, with its call audit
+```
+
+A trial record is self-contained enough to argue with:
+
+```json
+{"task_id": "cs-refund-expired", "ok": false, "turns": 0, "tokens": 300,
+ "audit": [{"tool": "get_order", "ok": true, "code": null},
+           {"tool": "create_refund", "ok": false, "code": "INVALID_STATE"}],
+ "reason": "...", "answer": "抱歉，无法为您办理退款。"}
+```
+
+`rrsi.py --domain cs readjudicate` / `reevaluate` replay the decisions against
+the stored trials without re-running anything, which is how the selection rules
+can be audited after the fact.
+
+## How the search roles are faked
+
+Same mechanism as `domains/mock`: `fake_llm.install()` rebinds `generate` in
+`rrsi.propose`, `rrsi.analyst`, `rrsi.digester`, `rrsi.critic`. Nothing under
+`rrsi/` is modified. Scripts are stateless — the turn is recovered by counting
+the `[you]` markers already in the prompt transcript, so a retried call replays
+the same step instead of drifting — and each edit is asserted against the live
+harness source before use, so a script that has drifted fails loudly rather than
+spinning the 40-turn action loop.
+
+## What this proves, and what it does not
+
+It proves the domain is real in the parts that matter for the claim: the agent
+acts on a stateful backend through eight tools, refusals carry structured hints,
+four distinct mechanisms each flip their own tickets, the four metrics are
+computed from the actual call audit, two non-compensatory guards constrain the
+search, and the leakage screen stops a memorising candidate before evaluation.
+
+It does not prove RRSI on this domain with a real model. The policy is scripted,
+so prompt-level evolution is inert by construction; the eight candidates are
+authored, not proposed; and `k=2` over ten tickets is a demonstration of
+variance, not a powered estimate. To make a stronger claim, set
+`RRSI_CS_POLICY=llm` (so prompts become live), remove the `fake_llm` install, and
+widen `T` and `k` — the harness, the world, the verifier and the guards already
+carry over unchanged.
