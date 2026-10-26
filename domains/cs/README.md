@@ -11,6 +11,8 @@ python3 domains/cs/run_demo.py            # full baseline + 4 rounds, ~20s
 python3 domains/cs/run_demo.py --reset    # start over (archives the old run)
 python3 domains/cs/generalize.py          # H_0 vs evolved across four splits, free
 python3 domains/cs/probe.py --dry-run     # the paid experiment's code path, free
+python3 domains/cs/caliber.py --confirm   # two calls: which model, where the
+                                          # reasoning tokens live, cache reported?
 ```
 
 `--reset` never deletes: the previous state is renamed to
@@ -168,7 +170,8 @@ against a stand-in still help when a real model is behind the protocol?**
 ```bash
 python3 domains/cs/probe.py --dry-run                     # free: same code path
 python3 domains/cs/probe.py --limit 10 --confirm \
-        --max-calls 80 --max-tokens 200000                # paid, capped
+        --max-calls 80 --max-tokens 120000 \
+        --price-in <in> --price-out <out> --max-usd 0.05  # paid, capped
 ```
 
 The design is deliberately narrow:
@@ -188,10 +191,15 @@ than per reply.
 
 The budget is enforced, not printed: a guard is consulted before every request
 and outside the retry loop, so a refusal sends nothing. `--max-calls` is exact,
-and `--max-tokens` bounds **input + output together** — each call is charged its
-full `max_tokens` of output before it is sent, so the token cap can only stop
-early. Starting a run is refused (exit 3) when the measured floor is within 3× of
-the budget, or when `--confirm` is missing.
+`--max-tokens` bounds **input + output together** — each call is charged its full
+`max_tokens` of output before it is sent, so the token cap can only stop early —
+and `--max-usd` is a **third, independent** limit in the unit an operator actually
+agreed to. It is not a conversion of the token cap: a token count is priced two
+ways at two rates, and the token cap's safety depends on the input estimate not
+undercounting. Without a price there is no dollar cap (`--max-usd` alone exits 3);
+prices without `--max-usd` only price the run afterwards, and the report says so.
+Starting a run is refused (exit 3) when the measured floor is within 3× of the
+budget, or when `--confirm` is missing.
 
 The cap covers the **experiment, not the process.** Every request is reserved in
 `runs/cs/probe_spend.jsonl` before it leaves, so stopping and restarting does not
@@ -224,8 +232,9 @@ reconcile against the provider's usage page.
 
 `tests/test_cs_probe_budget.py` proves the properties that could each look right
 and still spend money — nothing is sent, nothing is retried, nothing is recorded
-as a trial, and no restart resets the budget — by counting HTTP requests on a
-fake endpoint (105 checks, offline).
+as a trial, no restart resets the budget, and the amount is capped in dollars as
+well as tokens — by counting HTTP requests on a fake endpoint (137 checks,
+offline).
 
 The ten hand-written tickets are a **smoke test of the plumbing**, not an effect
 size. If the two arms tie, the result is not "the harness is useless": the
@@ -235,32 +244,47 @@ crossing the pass line. Only after the probe runs clean should the independent
 `test` split be measured — and `H_evo` must not be edited against `test`
 afterwards, or the number is a training score.
 
-### The first paid run, in three steps
+### The first paid run, in four steps
 
 Do not start with ten tickets. The first thing you want is not a score, it is
 evidence that the plumbing survives a real endpoint and that the bill matches.
 
 ```bash
-# 0. config only -- prints backend, model and endpoints, spends nothing
-python3 -m rrsi.llm
+# 0. config only -- prints backend, model, endpoints and what /models serves.
+#    Spends nothing.
+python3 -m rrsi.llm --models
 
-# 1. one ticket, both arms, two requests (the smoke test)
+# 1. billing caliber -- two small calls that settle what `usage` cannot state:
+#    which model actually answered, whether reasoning tokens are inside
+#    completion_tokens, and whether cache hits are reported at all.
+python3 domains/cs/caliber.py --confirm \
+        --price-in <in> --price-out <out> --max-usd 0.02
+
+# 2. one ticket, both arms, two requests (the smoke test)
 python3 domains/cs/probe.py --tickets cs-order-status --confirm \
         --max-calls 6 --max-tokens 40000
 
-# 2. the paired probe, only after step 1 reconciles with the provider's page
-python3 domains/cs/probe.py --limit 10 --confirm --max-calls 40 \
-        --max-tokens 200000 --price-in <in> --price-out <out>
+# 3. the paired probe, only after 1 and 2 reconcile with the provider's page
+python3 domains/cs/probe.py --limit 10 --confirm --max-calls 80 \
+        --max-tokens 120000 --price-in <in> --price-out <out> --max-usd 0.05
 ```
 
-Step 1 answers three questions that step 2 cannot answer cheaply: does the model
-speak the action protocol at all, does `usage` come back, and does the number in
-the report match the provider's usage page. If it does not, the difference is
-either a missing cache/reasoning breakdown or a tokenizer that the estimator
-does not model — both are printed, neither is guessed.
+Step 1 exists because three facts a cost model needs are **not** in the `usage`
+object: `response.model` is the provider's answer to "which model served this"
+(an alias or a gateway routes elsewhere, and then every price is for the wrong
+model); `reasoning_tokens` sits beside `completion_tokens` with no statement of
+whether it is inside; and a cache hit that is never reported is a discount that
+does not exist. `caliber.py` asks a question with a long derivation and a
+two-token answer, so "completion − visible ≈ reasoning" (inside) and "≈ 0"
+(outside) are an order of magnitude apart. It prints the raw `usage` and prices
+the run both ways rather than picking the flattering reading.
+
+Step 2 answers the questions a caliber probe cannot: does the model speak the
+action protocol at all, does `usage` come back on a real episode, and does the
+number in the report match the provider's page.
 
 **The ticket you debug on is a pilot sample.** If `cs-order-status` is used in
-step 1 and then included in the formal ten, the probe names it (`[pilot]`) and
+step 2 and then included in the formal ten, the probe names it (`[pilot]`) and
 reports the paired gain both with and without it. That does not remove the bias —
 you have already looked at that ticket's failures — it makes the choice explicit
 instead of invisible. Pick one of the two numbers and say which.
@@ -269,7 +293,8 @@ instead of invisible. Pick one of the two numbers and say which.
 failed. A 429 or a timeout still consumed a call, and on a timeout the provider
 may have executed it. `--max-tokens` is a heuristic estimate and is documented as
 such; the report prints how far it drifts from the provider's own count and warns
-when it undercounts.
+when it undercounts. `--max-usd` is the one that matches the thing you actually
+agreed to, and it is the only cap that survives the estimator being wrong.
 
 ## The evolvable object
 

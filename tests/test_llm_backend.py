@@ -291,6 +291,57 @@ def test_models_are_listed_and_a_stale_model_is_flagged():
             assert "not in that list" in text, text[:600]
 
 
+def test_the_served_model_is_read_from_the_reply():
+    """The id you send is a request; `response.model` is the answer.
+
+    A compatible endpoint can serve an alias, pin a different version, or route
+    by load, and every per-token price quoted for a run belongs to the model
+    that actually answered. So the reply's own field is recorded, must not be
+    confused with the configured id, and must not survive into the next call.
+    """
+    import subprocess
+    root = str(Path(__file__).resolve().parent.parent)
+    replies = [(200, {"model": "served-x", "id": "chatcmpl-1",
+                      "system_fingerprint": "fp_1",
+                      "choices": [{"message": {"role": "assistant",
+                                               "content": "OK"},
+                                   "finish_reason": "stop"}],
+                      "usage": {"prompt_tokens": 11, "completion_tokens": 2}}),
+               (200, {"id": "chatcmpl-2",
+                      "choices": [{"message": {"role": "assistant",
+                                               "content": "OK"},
+                                   "finish_reason": "stop"}],
+                      "usage": {"prompt_tokens": 11, "completion_tokens": 2}})]
+    with serving(replies) as (url, srv):
+        with env(RRSI_BACKEND="openai", RRSI_BASE_URL=url, RRSI_API_KEY="k",
+                 RRSI_SEARCH_MODEL="asked-x"):
+            llm.generate("hi", max_retries=1, max_tokens=8)
+            meta = llm.last_meta()
+            assert meta["served"] == "served-x", meta
+            assert meta["finish"] == "stop", meta
+            assert meta["fp"] == "fp_1", meta
+            assert meta["id"] == "chatcmpl-1", meta
+            assert llm.last_usage()["input"] == 11, llm.last_usage()
+
+            # A reply that omits `model` must leave nothing behind: reporting
+            # the previous call's model for this one would be the same class of
+            # error as reporting the requested id.
+            llm.generate("hi", max_retries=1, max_tokens=8)
+            meta = llm.last_meta() or {}
+            assert "served" not in meta, meta
+            assert meta["finish"] == "stop", meta
+
+            e = dict(os.environ)
+            e.update({"RRSI_BACKEND": "openai", "RRSI_BASE_URL": url,
+                      "RRSI_API_KEY": "k", "RRSI_SEARCH_MODEL": "asked-x"})
+            out = subprocess.run(
+                [sys.executable, "-m", "rrsi.llm", "--ping"], cwd=root, env=e,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace")
+            text = out.stdout + out.stderr
+            assert "asked" in text and "served" in text, text[:500]
+
+
 if __name__ == "__main__":
     import inspect
     fails = 0

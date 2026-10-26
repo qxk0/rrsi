@@ -259,6 +259,74 @@ Two limits of that guarantee, stated rather than implied:
 * reservation is pessimistic: a call that was cut off mid-flight is charged its
   full `max_tokens` on the next run even though it may have produced nothing.
 
+### F15 — the token cap was not a money cap
+
+`--max-tokens` looks like a budget and reads like a budget, but it is a count.
+`--price-in` / `--price-out` existed only to print `~$x` **after** the run: the
+report could tell you what you had spent and had no way to refuse the next
+request on that basis. Two consequences, both of which only appear when the
+prices are not what the estimate assumed:
+
+* the same 120k-token ceiling covers different bills depending on the
+  input/output split, because input and output are priced at different rates;
+* the whole safety of the token cap rests on `est_in` not undercounting, and the
+  one real measurement available says it is 14% *conservative* — one sample, at
+  one prompt shape, is not a guarantee.
+
+Fixed with `--max-usd`, checked in `Ledger.guard` alongside the other two limits,
+priced at the same worst case (input estimate + full `max_tokens` of output), and
+carried across restarts. The journal writes the dollar estimate **per reserve**
+rather than recomputing it on resume: the price a call was authorised under is
+not necessarily the price the next process would assume, and recomputing
+yesterday's tokens at today's price would silently move a cap an operator had
+already agreed to. Tests: `a money cap is a cap not a readout`,
+`the money cap survives a restart` (including "a changed price does not rewrite
+past spend"), `a money cap without a price is refused`.
+
+`--price-in/--price-out` without `--max-usd` still works, and now says out loud
+that it prices the run rather than limiting it. A cap that cannot be evaluated
+is not a cap, so `--max-usd` without a price exits 3 before anything loads.
+
+### Which model answered is a different question from which model you asked for
+
+The probe printed `model: deepseek-flash` because that is what was configured. A
+compatible endpoint can serve an alias, pin another version, or route by load,
+and every per-token price quoted for the run belongs to the model that actually
+answered. `response.model` — read off the reply body, no dashboard needed — is
+now recorded per episode (`policy_tokens.served`), carried on the journal's
+settle lines, and printed beside the requested id:
+
+```
+served model: someone-elses-model  (requested deepseek-flash)
+  ! the endpoint did not serve the id that was requested. ...
+```
+
+When the reply carries no `model` field the report says "an assumption, not an
+observation" rather than repeating the configured name. `tests/test_llm_backend.py`
+also asserts the meta is cleared per call, so a reply that omits the field cannot
+inherit the previous call's model.
+
+### `domains/cs/caliber.py` — the two facts a usage page settles and `usage` does not
+
+Two requests, bounded at 3 calls, that turn the remaining unknowns into
+observations:
+
+1. **Where reasoning tokens live.** `completion_tokens` and
+   `completion_tokens_details.reasoning_tokens` are reported side by side and the
+   API never says whether the second is inside the first. The probe asks a
+   question with a long derivation and a two-token answer, so the two hypotheses
+   ("completion − visible ≈ reasoning" vs "≈ 0") are an order of magnitude apart
+   and a rough tokenizer can still tell them apart. `classify()` is the pure
+   function, unit-tested on all four outcomes including "ambiguous → do not
+   guess".
+2. **Whether prefix caching is reported.** The same system block twice: if
+   `cached_tokens` never appears, every cache saving in the budget is a hope.
+
+It also prints the raw `usage` JSON verbatim, so the numbers can be matched
+against the provider's dashboard without re-deriving anything, and prices the run
+**both ways** when reasoning tokens are present rather than picking the
+flattering reading.
+
 ### The estimate is not the invoice
 
 `est_tokens` is a heuristic (CJK as 1 token/char, ASCII at 3.5 chars/token) and

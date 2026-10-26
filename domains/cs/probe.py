@@ -101,7 +101,7 @@ class Journal:
         confirmed bill nor free -- they are spend of unknown size, and the
         difference between the two counts is the only honest way to say so.
         """
-        total = {"calls": 0, "est_in": 0.0, "est_out": 0.0,
+        total = {"calls": 0, "est_in": 0.0, "est_out": 0.0, "usd": 0.0,
                  "in": 0, "out": 0, "cached": 0, "reasoning": 0,
                  "reserved_calls": 0, "settled_calls": 0, "bad": 0}
         if not self.path.exists():
@@ -117,7 +117,7 @@ class Journal:
                 continue
             if exp is not None and rec.get("exp") != exp:
                 continue
-            for k in ("calls", "est_in", "est_out", "in", "out", "cached",
+            for k in ("calls", "est_in", "est_out", "usd", "in", "out", "cached",
                       "reasoning"):
                 total[k] += rec.get(k) or 0
             if rec.get("ev") == "reserve":
@@ -138,6 +138,27 @@ class Journal:
                 continue
             if rec.get("ev") == "start":
                 out.append(rec)
+        return out
+
+    def served_models(self, exp: str | None = None) -> list[str]:
+        """Every model id a reply claimed to be, in first-seen order.
+
+        Read from the settle lines, so a resumed process still knows what
+        answered the part of the experiment that ran before it existed.
+        """
+        out: list[str] = []
+        if not self.path.exists():
+            return out
+        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if exp is not None and rec.get("exp") != exp:
+                continue
+            for mid in rec.get("served") or []:
+                if mid not in out:
+                    out.append(mid)
         return out
 
     def append(self, rec: dict) -> None:
@@ -161,28 +182,47 @@ class Ledger:
 
     The cap is on the experiment, not on the process: counters start from the
     journal, so a resumed run has less budget left, not a fresh allowance.
+
+    `max_usd` is a third, independent cap, and it is not a restatement of the
+    token cap. The token cap prices one token at one token; money prices them
+    two different ways at two different rates, so a token cap of 120k is
+    compatible with wildly different bills depending on the input/output split
+    and on whether the provider discounts cached input. Worse, the token cap's
+    safety rests on `est_in` not undercounting -- and the only measurement we
+    have says it is 12% conservative, which is one sample, not a guarantee. An
+    amount is the unit the operator actually agreed to, so it gets its own
+    check, computed from the same worst case (input estimate + full
+    `max_tokens`) and carried across restarts on the same journal.
     """
 
     def __init__(self, max_calls: int, max_tokens: int,
                  journal: Journal | None = None, exp: str = "",
-                 reset: bool = False):
+                 reset: bool = False, max_usd: float = 0.0,
+                 price_in: float = 0.0, price_out: float = 0.0):
         self.max_calls, self.max_tokens = max_calls, max_tokens
+        self.max_usd = float(max_usd or 0.0)
+        self.price_in, self.price_out = float(price_in or 0.0), float(
+            price_out or 0.0)
         self.journal, self.exp = journal, exp
         before = journal.totals(exp) if (journal and exp and not reset) else {}
         self.restored = {"calls": int(before.get("calls") or 0),
                          "est": float(before.get("est_in") or 0)
                          + float(before.get("est_out") or 0),
+                         "usd": float(before.get("usd") or 0.0),
                          "in": int(before.get("in") or 0),
                          "out": int(before.get("out") or 0)}
         self.calls = int(before.get("calls") or 0)
         self.est_in = float(before.get("est_in") or 0)
         self.est_out = float(before.get("est_out") or 0)
+        self.est_usd = float(before.get("usd") or 0.0)
         self.actual_in = int(before.get("in") or 0)
         self.actual_out = int(before.get("out") or 0)
         self.cached = int(before.get("cached") or 0)
         self.reasoning = int(before.get("reasoning") or 0)
         self.reserved_calls = int(before.get("reserved_calls") or 0)
         self.settled_calls = int(before.get("settled_calls") or 0)
+        self.served: list[str] = (journal.served_models(exp)
+                                  if (journal and exp and not reset) else [])
         self.stopped: str | None = None
 
     @property
@@ -194,11 +234,16 @@ class Ledger:
     def est(self) -> float:
         return self.est_in + self.est_out
 
+    def price(self, pin: float, pout: float) -> float:
+        """Worst-case dollars for one call: the estimate in, the ceiling out."""
+        return (pin * self.price_in + pout * self.price_out) / 1e6
+
     def guard(self, info: dict) -> None:
         if self.stopped:
             raise llm.BudgetExceeded(self.stopped)
         pin = est_tokens(info["system"]) + est_tokens(info["prompt"])
         pout = float(info["max_tokens"])
+        usd = self.price(pin, pout)
         if self.calls + 1 > self.max_calls:
             self.stopped = (f"call limit reached: {self.calls}/{self.max_calls} "
                             f"used, the next request was refused")
@@ -209,15 +254,25 @@ class Ledger:
                             f"next call ~{pin + pout:,.0f}, cap "
                             f"{self.max_tokens:,}")
             raise llm.BudgetExceeded(self.stopped)
+        if self.max_usd and self.est_usd + usd > self.max_usd:
+            self.stopped = (f"money limit reached: est. spent ${self.est_usd:.4f}"
+                            f" of ${self.max_usd:.4f}, the next call is worth up "
+                            f"to ${usd:.4f} at ${self.price_in}/M in + "
+                            f"${self.price_out}/M out")
+            raise llm.BudgetExceeded(self.stopped)
         self.calls += 1
         self.est_in += pin
         self.est_out += pout
+        self.est_usd += usd
         self.reserved_calls += 1
         if self.journal:
             # Reserve on disk BEFORE the request leaves: if this process is
             # killed during the call, the next run must still know it happened.
+            # `usd` is written as a number rather than recomputed on resume,
+            # because the price this call was authorised under is not
+            # necessarily the price the next process would assume.
             self.journal.append({"ev": "reserve", "exp": self.exp, "calls": 1,
-                                 "est_in": pin, "est_out": pout})
+                                 "est_in": pin, "est_out": pout, "usd": usd})
 
     def charge(self, usage: dict | None) -> None:
         if not usage:
@@ -228,17 +283,31 @@ class Ledger:
         self.actual_out += int(usage.get("output") or 0)
         self.cached += int(usage.get("cached") or 0)
         self.reasoning += int(usage.get("reasoning") or 0)
+        for mid in (usage.get("served") or []):
+            if mid not in self.served:
+                self.served.append(mid)
         if self.journal:
             self.journal.append({"ev": "settle", "exp": self.exp, "n": n,
                                  "in": int(usage.get("input") or 0),
                                  "out": int(usage.get("output") or 0),
                                  "cached": int(usage.get("cached") or 0),
-                                 "reasoning": int(usage.get("reasoning") or 0)})
+                                 "reasoning": int(usage.get("reasoning") or 0),
+                                 "served": list(usage.get("served") or [])})
 
 
 def est_tokens(s: str) -> float:
     cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
     return cjk + (len(s) - cjk) / 3.5
+
+
+def usd(x: float) -> str:
+    """Format an amount so a small one does not round to nothing.
+
+    A probe costs fractions of a cent, and `$0.0000` reads as "free" rather than
+    "less than a tenth of a cent" -- the same class of error as reporting an
+    unmeasured ticket as a failure.
+    """
+    return f"${x:.6f}" if abs(x) < 0.01 else f"${x:.4f}"
 
 
 class MeasuringPolicy(P.LLMPolicy):
@@ -429,6 +498,11 @@ def main() -> int:
                          "whole experiment, not one side of it")
     ap.add_argument("--price-in", type=float, default=0.0, help="USD per 1M input")
     ap.add_argument("--price-out", type=float, default=0.0, help="USD per 1M output")
+    ap.add_argument("--max-usd", type=float, default=0.0,
+                    help="hard cap on the estimated dollars of the whole "
+                         "experiment, checked before each request. Needs "
+                         "--price-in/--price-out; it is a separate constraint "
+                         "from --max-tokens, not a conversion of it")
     ap.add_argument("--dry-run", action="store_true",
                     help="scripted brain, zero spend; validates the pipeline")
     ap.add_argument("--confirm", action="store_true",
@@ -441,6 +515,18 @@ def main() -> int:
                          "earlier process. The caps then no longer bound the "
                          "whole experiment -- say why, out loud")
     args = ap.parse_args()
+
+    if args.max_usd and not (args.price_in or args.price_out):
+        print("refusing to start: --max-usd needs --price-in and/or --price-out. "
+              "Without a price a dollar figure is a number with no unit, and a "
+              "cap that cannot be evaluated is not a cap.")
+        return 3
+    if (args.price_in or args.price_out) and not args.max_usd:
+        # The distinction that matters: a price turns the report into a costing,
+        # not the run into a budget. Only --max-usd refuses a request.
+        print("note: --price-* without --max-usd prices the run after the fact; "
+              "it does not limit it. Add --max-usd to make the amount a "
+              "constraint rather than a readout.")
 
     os.environ["RRSI_CS_TASKSET"] = "legacy" if args.set == "legacy" else "generated"
     os.environ["RRSI_CS_POLICY"] = "scripted" if args.dry_run else "llm"
@@ -511,7 +597,9 @@ def main() -> int:
           "here; the only caller of the model is the frozen agent policy")
     print(f"pre-flight floor: ~{floor:,.0f} input tokens (scripted flow, "
           f"output not counted, so this is a lower bound)")
-    print(f"limits: {args.max_calls} calls, {args.max_tokens:,} est. tokens")
+    print(f"limits: {args.max_calls} calls, {args.max_tokens:,} est. tokens"
+          + (f", ${args.max_usd:.4f} est. at ${args.price_in}/M in + "
+             f"${args.price_out}/M out" if args.max_usd else ""))
     if len(ids) < 5:
         print(f"sample: {len(ids)} ticket(s). This is a smoke test of the "
               f"plumbing -- it cannot estimate an effect, and any difference "
@@ -556,7 +644,8 @@ def main() -> int:
                        or (RUNS / "cs" / "probe_spend.jsonl"))
     journal = None if args.dry_run else Journal(ledger_path)
     ledger = Ledger(args.max_calls, args.max_tokens, journal=journal, exp=exp,
-                    reset=args.reset_spend)
+                    reset=args.reset_spend, max_usd=args.max_usd,
+                    price_in=args.price_in, price_out=args.price_out)
     if not args.dry_run:
         if args.reset_spend:
             print(f"\n! --reset-spend: ignoring {ledger.restored['calls']} calls "
@@ -567,15 +656,20 @@ def main() -> int:
             print(f"\nresuming experiment {exp}: an earlier process spent "
                   f"{ledger.restored['calls']} calls, est "
                   f"{ledger.restored['est']:,.0f} tokens "
-                  f"(provider: in {ledger.restored['in']:,} out "
+                  + (f"/ ${ledger.restored['usd']:.4f} "
+                     if args.max_usd else "")
+                  + f"(provider: in {ledger.restored['in']:,} out "
                   f"{ledger.restored['out']:,}). The cap covers the whole "
                   f"experiment, so only "
                   f"{max(0, args.max_calls - ledger.calls)} calls remain.")
-        if ledger.calls >= args.max_calls or ledger.est >= args.max_tokens:
+        if (ledger.calls >= args.max_calls or ledger.est >= args.max_tokens
+                or (args.max_usd and ledger.est_usd >= args.max_usd)):
             print(f"\nrefusing to start: this experiment has already used its "
-                  f"budget ({ledger.calls} calls, est {ledger.est:,.0f} tokens). "
-                  f"Raise --max-calls / --max-tokens, or pass --reset-spend to "
-                  f"authorise more spending.")
+                  f"budget ({ledger.calls} calls, est {ledger.est:,.0f} tokens"
+                  + (f", ${ledger.est_usd:.4f}" if args.max_usd else "")
+                  + f"). Raise --max-calls / --max-tokens"
+                  + (" / --max-usd" if args.max_usd else "")
+                  + ", or pass --reset-spend to authorise more spending.")
             return 3
         # A header per experiment, so a later run can tell which tickets were
         # already measured against this model -- and therefore which ones are
@@ -744,10 +838,12 @@ def main() -> int:
               f"would apply to a paid run)")
     else:
         print(f"\nbudget scope: experiment {exp}, cap {args.max_calls} calls / "
-              f"{args.max_tokens:,} est. tokens")
+              f"{args.max_tokens:,} est. tokens"
+              + (f" / ${args.max_usd:.4f}" if args.max_usd else ""))
         print(f"  spent by this experiment: {ledger.calls} calls, est "
               f"{ledger.est:,.0f} (in {ledger.est_in:,.0f} + out "
-              f"{ledger.est_out:,.0f})")
+              f"{ledger.est_out:,.0f})"
+              + (f", ${ledger.est_usd:.4f}" if args.max_usd else ""))
         if ledger.restored["calls"]:
             print(f"    of which before this process: {ledger.restored['calls']} "
                   f"calls, est {ledger.restored['est']:,.0f} "
@@ -805,12 +901,49 @@ def main() -> int:
             print("  this is the endpoint's claim, not an invoice: reconcile it "
                   "against the provider's own usage page after the run")
 
+        # What answered, as distinct from what was asked for. Only the reply can
+        # say: a compatible endpoint serves aliases, pins versions, or routes by
+        # load, and a price quoted for a different model is a wrong number that
+        # looks right. Read from the response body, so it needs no dashboard.
+        asked = model or "(dry run)"
+        if ledger.served:
+            print(f"\nserved model: {', '.join(ledger.served)}  "
+                  f"(requested {asked})")
+            if model and any(m != model for m in ledger.served):
+                print("  ! the endpoint did not serve the id that was requested. "
+                      "Prices, context window and even tokenisation can differ "
+                      "per served model, so check the provider's dashboard for "
+                      "this exact id before trusting any cost figure here.")
+        elif not args.dry_run:
+            if ledger.calls:
+                print(f"\nserved model: the reply carried no `model` field, so "
+                      f"'which model answered' is an assumption ({asked}), not an "
+                      f"observation")
+            else:
+                print(f"\nserved model: nothing was requested in this process "
+                      f"(every trial was reused) and no earlier trial recorded "
+                      f"one; {asked} is an assumption")
+
         if args.price_in or args.price_out:
-            usd = ((billed_in + orphan_in) * args.price_in
-                   + (billed_out + orphan_out) * args.price_out) / 1e6
-            print(f"\n  ~${usd:.4f} at ${args.price_in}/M in, "
+            usd_total = ((billed_in + orphan_in) * args.price_in
+                         + (billed_out + orphan_out) * args.price_out) / 1e6
+            print(f"\n  ~{usd(usd_total)} at ${args.price_in}/M in, "
                   f"${args.price_out}/M out (from provider token counts, before "
                   f"any cache discount)")
+            if ledger.reasoning:
+                # Whether a reasoning token is already inside `completion_tokens`
+                # is a provider-specific fact this run cannot observe. Rather
+                # than pick the flattering reading, price both: the gap is the
+                # size of the error a wrong assumption would buy.
+                alt = ((billed_in + orphan_in) * args.price_in
+                       + (billed_out + orphan_out + ledger.reasoning)
+                       * args.price_out) / 1e6
+                print(f"  if reasoning tokens are billed ON TOP of "
+                      f"completion_tokens: ~{usd(alt)} "
+                      f"({ledger.reasoning:,} extra output tokens). The two "
+                      f"readings differ by {usd(alt - usd_total)}; until the "
+                      f"provider's usage page says which, the higher one is the "
+                      f"safe one.")
     if aborted:
         print(f"\nABORTED: {aborted}")
         if in_flight:

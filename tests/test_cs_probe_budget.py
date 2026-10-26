@@ -49,6 +49,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "domains" / "cs"))
 
 from rrsi import llm                                            # noqa: E402
+import caliber                                                  # noqa: E402
 import policy as P                                              # noqa: E402
 import probe                                                    # noqa: E402
 import tasks as T                                               # noqa: E402
@@ -65,7 +66,10 @@ FAILED = []
 
 
 def check(name, cond, detail=""):
-    print(f"  {'ok  ' if cond else 'FAIL'} {name}" + (f"  {detail}" if detail else ""))
+    # Details are often the tail of a multi-line report; collapse them so one
+    # assertion stays one line and a failure is readable in a terminal.
+    d = " ".join(str(detail).split())[:200] if detail else ""
+    print(f"  {'ok  ' if cond else 'FAIL'} {name}" + (f"  {d}" if d else ""))
     if not cond:
         FAILED.append(name)
 
@@ -527,6 +531,18 @@ def _run_probe(argv: list[str]) -> tuple[int, str]:
     return code, buf.getvalue()
 
 
+def _run_caliber(argv: list[str]) -> tuple[int, str]:
+    buf = io.StringIO()
+    saved = sys.argv
+    sys.argv = ["caliber.py"] + argv
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = caliber.main()
+    finally:
+        sys.argv = saved
+    return code, buf.getvalue()
+
+
 def test_the_entry_point_refuses_before_it_spends():
     """The three refusals that must happen on the command line, without a key,
     without a request, and with a non-zero exit code so a shell script stops."""
@@ -937,6 +953,219 @@ def test_a_moved_branch_does_not_reuse_old_trials():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_a_money_cap_is_a_cap_not_a_readout():
+    """Counts and tokens are not the unit the operator agreed to.
+
+    A token cap prices one token as one token; money prices input and output at
+    two different rates, so the same 120k-token ceiling covers wildly different
+    bills. `--max-usd` is therefore a third, independent check -- and the one
+    property that matters is the same as for the other two: it refuses BEFORE
+    the request, so a refusal costs nothing.
+
+    Priced as output-only so the per-call figure is exact (512 ceiling tokens)
+    regardless of how long the prompt happens to be.
+    """
+    with serving([_ok() for _ in range(4)]) as srv, \
+         env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+             RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+        # 512 tokens at $1/M = $0.000512 a call; $0.0006 buys exactly one.
+        led = probe.Ledger(max_calls=10, max_tokens=10 ** 9, max_usd=0.0006,
+                           price_out=1.0)
+        llm.set_guard(led.guard)
+        outcomes = []
+        try:
+            for _ in range(3):
+                try:
+                    outcomes.append(type(_act()).__name__)
+                except llm.BudgetExceeded as e:
+                    outcomes.append(str(e))
+        finally:
+            llm.set_guard(None)
+        check("money: the first call fits the cap", outcomes[0] == "dict",
+              str(outcomes[0]))
+        check("money: the second is refused", "money limit" in str(outcomes[1]),
+              str(outcomes[1])[:80])
+        check("money: the refusal names the amount and the rate",
+              "$0.0006" in str(outcomes[1]) and "/M" in str(outcomes[1]),
+              str(outcomes[1])[:90])
+        check("money: nothing extra reached the endpoint", len(srv.seen) == 1,
+              str(len(srv.seen)))
+        check("money: the estimate is the worst case, not the best case",
+              abs(led.est_usd - 0.000512) < 1e-9, f"${led.est_usd:.6f}")
+
+
+def test_the_money_cap_survives_a_restart():
+    """Two things a resumable money cap has to get right, and they pull apart.
+
+    The spend so far must come back from the journal (otherwise every restart
+    buys a fresh budget), and it must come back *at the prices it was authorised
+    under* -- recomputing yesterday's tokens at today's price would silently
+    raise or lower the cap when an operator corrects a price.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_money_"))
+    try:
+        jp = tmp / "s.jsonl"
+        l1 = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e",
+                          price_out=1.0)
+        for _ in range(2):
+            l1.guard({"system": "", "prompt": "", "max_tokens": 512})
+        check("money resume: two calls cost $0.001024 at $1/M",
+              abs(l1.est_usd - 0.001024) < 1e-9, f"${l1.est_usd:.6f}")
+
+        l2 = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e",
+                          max_usd=0.0015, price_out=1.0)
+        check("money resume: the spend comes back from the journal",
+              abs(l2.est_usd - 0.001024) < 1e-9, f"${l2.est_usd:.6f}")
+        check("money resume: the calls come back too", l2.calls == 2, str(l2.calls))
+        try:
+            l2.guard({"system": "", "prompt": "", "max_tokens": 512})
+            refused = ""
+        except llm.BudgetExceeded as e:
+            refused = str(e)
+        check("money resume: the old spend eats the new cap",
+              "money limit" in refused, refused[:80])
+
+        # Same journal, a doubled price: the historical estimate must not move.
+        l3 = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e",
+                          price_out=2.0)
+        check("money resume: a changed price does not rewrite past spend",
+              abs(l3.est_usd - 0.001024) < 1e-9, f"${l3.est_usd:.6f}")
+        check("money resume: but it does price the next call at the new rate",
+              abs(l3.price(0, 512) - 0.001024) < 1e-9,
+              f"${l3.price(0, 512):.6f}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_money_cap_without_a_price_is_refused():
+    """A cap that cannot be evaluated is not a cap. Refusing here is cheaper
+    than discovering it after the run, when the "cap" turns out to have been a
+    printout."""
+    with env():
+        code, out = _run_probe(["--dry-run", "--max-usd", "1"])
+    check("money entry: --max-usd alone exits 3", code == 3, f"exit={code}")
+    check("money entry: and says it needs a price",
+          "needs --price-in" in out, out[:110].strip())
+
+
+def test_prices_without_a_cap_only_price_the_run():
+    """The distinction the operator has to be told out loud: adding prices turns
+    the report into a costing. It does not turn the run into a budget."""
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("money entry: price note skipped (run run_demo.py first)", True)
+        return
+    with env():
+        code, out = _run_probe(["--dry-run", "--limit", "1",
+                                "--price-in", "0.28", "--price-out", "0.42"])
+    check("money entry: prices without --max-usd still run", code == 0,
+          f"exit={code}")
+    check("money entry: it says the price does not limit anything",
+          "does not limit it" in out, out[:160].strip())
+
+
+def test_the_report_names_the_model_that_actually_answered():
+    """`response.model` is the only observation of which model answered.
+
+    Configure one id, be served another: the report must show both and say that
+    every per-token price in it belongs to a model the operator did not ask for.
+    A report that echoes the configured name cannot notice an alias, and an
+    alias is the cheapest way to run an expensive experiment by accident.
+    """
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("served: skipped (run `python3 domains/cs/run_demo.py` first)", True)
+        return
+    asked = f"aliased-{os.getpid()}-{int(time.time()) % 100000}"
+    reply = (200, {"model": "someone-elses-model", "id": "chatcmpl-1",
+                   "choices": [{"message": {"role": "assistant",
+                                            "content": json.dumps(
+                                                {"final": "已签收。"})},
+                                "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 900, "completion_tokens": 20}})
+    tmp = Path(tempfile.mkdtemp(prefix="probe_served_"))
+    argv = ["--limit", "1", "--confirm", "--max-calls", "10",
+            "--max-tokens", "60000", "--spend-ledger", str(tmp / "s.jsonl")]
+    try:
+        with serving([reply] * 8) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=asked):
+                code, out = _run_probe(argv)
+        check("served: the run still finishes", code == 0, f"exit={code}")
+        check("served: the reply's own model id is reported",
+              "served model: someone-elses-model" in out, out[-320:])
+        check("served: it is reported next to what was asked for",
+              f"requested {asked}" in out, out[-320:])
+        check("served: a mismatch is called out, not smoothed over",
+              "did not serve the id that was requested" in out, out[-320:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_the_caliber_verdict_separates_inside_from_outside():
+    """The one arithmetic question a usage page answers and the API does not:
+    whether `reasoning_tokens` is already inside `completion_tokens`.
+
+    The test is built to survive a bad tokenizer -- the question is chosen so the
+    two hypotheses differ by an order of magnitude -- so the classifier only has
+    to separate "the gap is the thinking" from "the gap is nothing".
+    """
+    check("caliber: thinking inside completion is recognised",
+          caliber.classify(200, 210, 10) == "inside",
+          caliber.classify(200, 210, 10))
+    check("caliber: thinking on top is recognised",
+          caliber.classify(200, 12, 10) == "outside",
+          caliber.classify(200, 12, 10))
+    check("caliber: no reasoning reported is not the same as zero",
+          caliber.classify(0, 12, 10) == "unreported",
+          caliber.classify(0, 12, 10))
+    check("caliber: a gap that fits neither reading is not guessed",
+          caliber.classify(200, 100, 10) == "ambiguous",
+          caliber.classify(200, 100, 10))
+
+
+def test_the_caliber_probe_spends_two_calls_and_names_the_verdict():
+    """End to end against a local endpoint: the probe must stop at two calls,
+    read the served model, and turn the arithmetic into a sentence an operator
+    can act on."""
+    tmp = Path(tempfile.mkdtemp(prefix="probe_caliber_"))
+    reply = (200, {"model": "fake-served", "id": "x",
+                   "choices": [{"message": {"role": "assistant",
+                                            "content": "{\"n\": 3395}"},
+                                "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 300, "completion_tokens": 210,
+                             "completion_tokens_details": {"reasoning_tokens": 200}}})
+    try:
+        with serving([reply] * 6) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+                code, out = _run_caliber(["--confirm", "--spend-ledger",
+                                          str(tmp / "s.jsonl"),
+                                          "--price-in", "0.28",
+                                          "--price-out", "0.42"])
+        check("caliber: exits 0", code == 0, f"exit={code}\n{out[-300:]}")
+        check("caliber: exactly two requests, no retries", len(srv.seen) == 2,
+              str(len(srv.seen)))
+        check("caliber: it reports the served model", "fake-served" in out,
+              out[:400])
+        check("caliber: it names the reasoning verdict", "INSIDE" in out,
+              out[-400:])
+        check("caliber: it prices both readings so neither is assumed",
+              "reasoning on top" in out, out[-400:])
+        check("caliber: the calls land in the shared spend journal",
+              (tmp / "s.jsonl").exists()
+              and '"caliber-' in (tmp / "s.jsonl").read_text(encoding="utf-8"),
+              "journal")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_the_caliber_probe_refuses_without_confirm():
+    with env():
+        code, out = _run_caliber([])
+    check("caliber: no --confirm, no spend", code == 3, f"exit={code}")
+    check("caliber: it says so", "refusing to spend" in out, out[:90].strip())
+    check("caliber: nothing was installed on the llm module", llm._guard is None)
+
+
 def test_no_network_was_needed():
     check("offline: no RRSI_* variables survive the tests",
           not [k for k in os.environ if k.startswith("RRSI_")])
@@ -966,6 +1195,14 @@ def main() -> int:
                test_a_moved_branch_does_not_reuse_old_trials,
                test_the_paid_path_runs_end_to_end_against_a_local_endpoint,
                test_usage_caliber_fields_reach_the_report,
+               test_a_money_cap_is_a_cap_not_a_readout,
+               test_the_money_cap_survives_a_restart,
+               test_a_money_cap_without_a_price_is_refused,
+               test_prices_without_a_cap_only_price_the_run,
+               test_the_report_names_the_model_that_actually_answered,
+               test_the_caliber_verdict_separates_inside_from_outside,
+               test_the_caliber_probe_spends_two_calls_and_names_the_verdict,
+               test_the_caliber_probe_refuses_without_confirm,
                test_no_network_was_needed):
         print(f"\n{fn.__name__}")
         fn()

@@ -178,6 +178,7 @@ class LLMPolicy:
         self.spent = {"input": 0, "output": 0, "calls": 0}
         self.degraded = 0            # replies that were not a usable action
 
+
     # The protocol lives in the harness's own prompt file so that it is part of
     # the evolvable surface; this method is only the fallback for callers that
     # drive the policy without a harness (tests, probes).
@@ -233,6 +234,16 @@ class LLMPolicy:
             for extra in ("cached", "reasoning"):
                 if u.get(extra):
                     self.spent[extra] = self.spent.get(extra, 0) + int(u[extra])
+        # Which model actually answered, per the reply's own `model` field. A
+        # compatible endpoint can serve an alias, pin a different version, or
+        # route by load, so the id we asked for is a request and this is the
+        # answer. Kept as a set of names rather than a counter: the useful fact
+        # is "every reply came from one unexpected model", not how many.
+        served = (llm.last_meta() or {}).get("served")
+        if served:
+            names = self.spent.setdefault("served", [])
+            if served not in names:
+                names.append(served)
         return self._parse(raw)
 
     def _parse(self, raw: str | None) -> dict:

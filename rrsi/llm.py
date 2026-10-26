@@ -95,6 +95,14 @@ _rr = itertools.count()
 # so a caller that has to report a bill (a domain that scores cost) reads it
 # here. None means "the endpoint did not report usage".
 _usage = threading.local()
+# What the reply said about itself, per thread. Not a quantity, so it lives
+# apart from `_usage`: `served` is the provider's own answer to "which model did
+# you route this to", and on a compatible endpoint that can differ from the id
+# we sent (aliases, version pinning, gateway routing). Reading it off the reply
+# is the only way to know without logging into a billing console, and a run
+# whose report says "model: deepseek-flash" when the endpoint served something
+# else is a run whose cost per token is unknown.
+_meta = threading.local()
 
 
 def last_usage() -> dict | None:
@@ -109,6 +117,19 @@ def last_usage() -> dict | None:
     """
     u = getattr(_usage, "value", None)
     return dict(u) if u else None
+
+
+def last_meta() -> dict | None:
+    """The last reply's own account of itself, or None if it said nothing.
+
+    Keys are present only when the endpoint sent them:
+      `served`  the `model` field of the response -- what actually answered
+      `finish`  `finish_reason`; "length" means the reply was cut off
+      `fp`      `system_fingerprint`, when the provider uses one
+      `id`      the response id, for matching against a provider-side log
+    """
+    m = getattr(_meta, "value", None)
+    return dict(m) if m else None
 
 
 _VERTEX_ALIASES = {"vertex", "vertex_ai", "anthropic_vertex"}
@@ -252,6 +273,10 @@ def _call_vertex(idx: int, mdl: str, sys_prompt: str, prompt: str,
     if temperature is not None:
         kwargs["temperature"] = temperature
     resp = _vertex_client(idx).messages.create(**kwargs)
+    _meta.value = {k: v for k, v in
+                   {"served": getattr(resp, "model", None),
+                    "id": getattr(resp, "id", None),
+                    "finish": getattr(resp, "stop_reason", None)}.items() if v}
     text = "".join(b.text for b in resp.content
                    if getattr(b, "type", "") == "text")
     u = getattr(resp, "usage", None)
@@ -340,6 +365,13 @@ def _call_openai(idx: int, mdl: str, sys_prompt: str, prompt: str,
         payload["response_format"] = {"type": "json_object"}
     url = _chat_url(base)
     resp = _post_json(url, key, payload, _timeout())
+    # Read back what answered BEFORE parsing the content: a reply that is cut
+    # off or unparseable is exactly the case where "which model blew the budget"
+    # matters most, and `_openai_text` raises before anything is recorded.
+    meta = {"served": resp.get("model"), "id": resp.get("id"),
+            "fp": resp.get("system_fingerprint"),
+            "finish": ((resp.get("choices") or [{}])[0] or {}).get("finish_reason")}
+    _meta.value = {k: v for k, v in meta.items() if v}
     u = resp.get("usage") or {}
     if u:
         _usage.value = {"input": int(u.get("prompt_tokens") or 0),
@@ -433,6 +465,7 @@ def generate(prompt: str, system: str | None = None, max_retries: int = 6,
     mt = int(max_tokens or _env("RRSI_MAX_TOKENS") or MAX_TOKENS)
     temp = _temperature(temperature)
     _usage.value = None                    # a failure must not leave a stale bill
+    _meta.value = None                     # nor a stale model id
     backend = _backend()
     n = len(_vertex_projects()) if backend == "vertex" else len(_endpoints())
     call = _call_vertex if backend == "vertex" else _call_openai
@@ -491,6 +524,14 @@ if __name__ == "__main__":
                       f"which is not in that list; the first call will fail")
     if "--ping" in sys.argv[1:]:
         print(generate("Reply with exactly: OK", max_tokens=16))
+        # Asked for one id, but only the reply knows which one answered: an
+        # alias or a gateway can route elsewhere, and then every per-token price
+        # this run quotes is a price for the wrong model.
+        meta = last_meta() or {}
+        print(json.dumps({"ping": {"asked": _resolve_model(None),
+                                   "served": meta.get("served"),
+                                   "finish": meta.get("finish"),
+                                   "usage": last_usage()}}, indent=1))
     elif not endpoints or endpoints[0].startswith("<unconfigured"):
         print("configure an endpoint first: RRSI_VERTEX_PROJECTS, or "
               "RRSI_BACKEND=openai with RRSI_BASE_URL / RRSI_API_KEY "
