@@ -111,10 +111,10 @@ class CSDomain(Domain):
                 out.parent.mkdir(parents=True, exist_ok=True)
                 task = T.TASKS[tid]
                 world = World(flaky=task.flaky)
+                brain = P.build(session=T.SESSION)
                 rec = {"task_id": tid, "trial": j, "opening": task.opening,
-                       "goal": task.goal, "policy": P.build.__name__}
+                       "goal": task.goal, "policy": brain.name}
                 try:
-                    brain = P.build(session=T.SESSION)
                     ep = harness.run_episode(task.opening, world, brain,
                                              T.ScriptedUser(task.clarifications))
                     ok, reason = task.check(world, ep)
@@ -122,20 +122,31 @@ class CSDomain(Domain):
                                 "tokens": ep.tokens, "steps": ep.steps,
                                 "notes": list(ep.notes), "ok": bool(ok),
                                 "reason": str(reason)[:400],
-                                "audit": [{"tool": t, "ok": o, "code": c}
-                                          for t, _a, o, c in world.audit],
+                                "audit": [{"tool": t, "args": a, "ok": o, "code": c}
+                                          for t, a, o, c in world.audit],
                                 "error": None})
+                except P.PolicyError as e:        # the brain failed, not the harness
+                    rec.update({"answer": "", "turns": 0, "tokens": 0, "steps": 0,
+                                "notes": [], "ok": False,
+                                "reason": "policy raised", "audit": [],
+                                "error": f"{type(e).__name__}: {e}"})
                 except Exception as e:            # noqa: BLE001 - a crash is a 0
                     rec.update({"answer": "", "turns": 0, "tokens": 0, "steps": 0,
                                 "notes": [], "ok": False,
                                 "reason": "harness raised", "audit": [],
                                 "error": f"{type(e).__name__}: {e}"})
+                spent = getattr(brain, "spent", None)
+                if spent:
+                    rec["policy_tokens"] = dict(spent)
+                if getattr(brain, "degraded", 0):
+                    rec["degraded_replies"] = brain.degraded
                 out.write_text(json.dumps(rec, ensure_ascii=False, indent=1))
 
     def score(self, runs_dir: Path, job: str, ids: list[str], k: int
               ) -> tuple[dict, dict]:
         per_task = {}
         wrong = calls = turns = passed = trials = 0
+        pin = pout = pcalls = degraded = 0
         for tid in ids:
             rewards, tokens, missing = [], [], 0
             for j in range(k):
@@ -151,6 +162,11 @@ class CSDomain(Domain):
                 turns += rec.get("turns") or 0
                 passed += 1 if rec.get("ok") else 0
                 trials += 1
+                pt = rec.get("policy_tokens") or {}
+                pin += pt.get("input", 0)
+                pout += pt.get("output", 0)
+                pcalls += pt.get("calls", 0)
+                degraded += rec.get("degraded_replies", 0)
                 for a in rec.get("audit") or []:
                     calls += 1
                     if not a.get("ok") and a.get("code") != "TRANSIENT":
@@ -161,6 +177,15 @@ class CSDomain(Domain):
                  "wrong_calls": wrong,
                  "wrong_tool_rate": round(wrong / calls, 4) if calls else 0.0,
                  "avg_turns": round(turns / trials, 3) if trials else 0.0}
+        if pcalls:
+            # Only meaningful when the brain is a real model: C above is the
+            # harness's own TOKENS_PER_* budget, this is what the endpoint
+            # actually billed. Kept out of C so the search signal stays
+            # comparable between a scripted and a paid run.
+            extra.update({"llm_calls": pcalls, "cost_real_input": pin,
+                          "cost_real_output": pout,
+                          "cost_real_tokens": pin + pout,
+                          "degraded_replies": degraded})
         return per_task, extra
 
     # -------------------------------------------------------------- guards --
@@ -191,7 +216,8 @@ class CSDomain(Domain):
                  f"[step 0] user: {rec.get('opening')}"]
         for i, a in enumerate(rec.get("audit") or [], start=1):
             state = "ok" if a.get("ok") else f"error {a.get('code')}"
-            lines.append(f"[step {i}] tool {a.get('tool')} -> {state}")
+            args = json.dumps(a.get("args") or {}, ensure_ascii=False)
+            lines.append(f"[step {i}] tool {a.get('tool')}({args}) -> {state}")
         lines += [f"[step {len(rec.get('audit') or []) + 1}] agent: "
                   f"{rec.get('answer') or '(no reply)'}"]
         if rec.get("error"):

@@ -91,6 +91,17 @@ _JSON_SUFFIX = ("\n\nOutput ONLY a single valid JSON object. No prose before or 
 _clients: dict = {}
 _clients_lock = threading.Lock()
 _rr = itertools.count()
+# Token usage of the most recent call, per thread. `generate` returns text only,
+# so a caller that has to report a bill (a domain that scores cost) reads it
+# here. None means "the endpoint did not report usage".
+_usage = threading.local()
+
+
+def last_usage() -> dict | None:
+    """`{"input": n, "output": n}` for the last call on this thread, or None."""
+    u = getattr(_usage, "value", None)
+    return dict(u) if u else None
+
 
 _VERTEX_ALIASES = {"vertex", "vertex_ai", "anthropic_vertex"}
 _OPENAI_ALIASES = {"openai", "compat", "openai_compatible", "litellm"}
@@ -235,6 +246,10 @@ def _call_vertex(idx: int, mdl: str, sys_prompt: str, prompt: str,
     resp = _vertex_client(idx).messages.create(**kwargs)
     text = "".join(b.text for b in resp.content
                    if getattr(b, "type", "") == "text")
+    u = getattr(resp, "usage", None)
+    if u is not None:
+        _usage.value = {"input": int(getattr(u, "input_tokens", 0) or 0),
+                        "output": int(getattr(u, "output_tokens", 0) or 0)}
     if not text:
         raise RuntimeError(f"empty response from vertex ({mdl})")
     return text
@@ -310,7 +325,12 @@ def _call_openai(idx: int, mdl: str, sys_prompt: str, prompt: str,
     if json_only and _env("RRSI_RESPONSE_FORMAT").lower() == "json":
         payload["response_format"] = {"type": "json_object"}
     url = _chat_url(base)
-    return _openai_text(_post_json(url, key, payload, _timeout()), url)
+    resp = _post_json(url, key, payload, _timeout())
+    u = resp.get("usage") or {}
+    if u:
+        _usage.value = {"input": int(u.get("prompt_tokens") or 0),
+                        "output": int(u.get("completion_tokens") or 0)}
+    return _openai_text(resp, url)
 
 
 def _timeout() -> float:
@@ -329,6 +349,7 @@ def generate(prompt: str, system: str | None = None, max_retries: int = 6,
     sys_prompt = (system or "") + (_JSON_SUFFIX if json_only else "")
     mt = int(max_tokens or _env("RRSI_MAX_TOKENS") or MAX_TOKENS)
     temp = _temperature(temperature)
+    _usage.value = None                    # a failure must not leave a stale bill
     backend = _backend()
     n = len(_vertex_projects()) if backend == "vertex" else len(_endpoints())
     call = _call_vertex if backend == "vertex" else _call_openai

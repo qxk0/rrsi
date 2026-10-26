@@ -140,12 +140,27 @@ def render(data: dict) -> str:
     return f"已完成：{json.dumps(data, ensure_ascii=False)}"
 
 
+class PolicyError(RuntimeError):
+    """The policy failed to produce a decision (transport, auth, bad reply).
+
+    Deliberately distinct from anything the harness can raise: a paid run whose
+    score is 0 because the endpoint 401'd must not be read as a harness that
+    regressed. `adapter.run` labels the trial "policy raised" for this type.
+    """
+
+
 class LLMPolicy:
     """The same protocol, backed by a real model.
 
     Used when `RRSI_CS_POLICY=llm`. The harness is byte-identical either way:
     it only ever sees `act()` returning a tool call or a final answer, so a
     scaffold evolved against the scripted brain still runs a real one.
+
+    Unlike the scripted brain this one costs money and is not deterministic, so
+    it also accumulates the endpoint's own token counts in `spent` -- the domain
+    reports them separately from the harness's declared `TOKENS_PER_*` budget,
+    because a harness that inflates its own budget should not also be able to
+    hide the real bill.
     """
 
     name = "llm"
@@ -153,7 +168,12 @@ class LLMPolicy:
     def __init__(self, session: dict | None = None, model: str | None = None):
         self.session = session or {"customer_id": "C1", "member_id": "M2001"}
         self.model = model
+        self.spent = {"input": 0, "output": 0, "calls": 0}
+        self.degraded = 0            # replies that were not a usable action
 
+    # The protocol lives in the harness's own prompt file so that it is part of
+    # the evolvable surface; this method is only the fallback for callers that
+    # drive the policy without a harness (tests, probes).
     def _system(self, tools: list) -> str:
         return (
             "You are a customer-service agent. You have exactly these tools:\n"
@@ -164,10 +184,7 @@ class LLMPolicy:
             '{"tool": "<name>", "args": {...}}   to call a tool\n'
             '{"final": "<reply to the user>"}     to answer the user')
 
-    def act(self, text: str, observations: list, tools: list | None = None,
-            system: str | None = None) -> dict:
-        from rrsi.llm import generate
-        tools = tools or self.tools
+    def _prompt(self, text: str, observations: list) -> str:
         convo = [f"USER: {text}"]
         for o in observations:
             convo.append("OBSERVATION: " + json.dumps(o, ensure_ascii=False))
@@ -177,13 +194,54 @@ class LLMPolicy:
                          f"{failed.get('code')}. Read its hint and change your "
                          "approach instead of repeating the same call.")
         convo.append("Next action:")
-        raw = generate("\n".join(convo), system=system or self._system(tools),
-                       json_only=True, model=self.model)
+        return "\n".join(convo)
+
+    def act(self, text: str, observations: list, tools: list | None = None,
+            system: str | None = None) -> dict:
+        from rrsi import llm
+        raw = None
         try:
-            out = json.loads(raw)
-        except json.JSONDecodeError:
+            # The system message is the stable prefix (harness prompt + tool
+            # list), so automatic prefix caching works without cache_prefix --
+            # passing both would duplicate the text in the request.
+            raw = llm.generate(self._prompt(text, observations),
+                               system=system or self._system(tools or []),
+                               json_only=True, model=self.model,
+                               temperature=0.0)
+        except Exception as e:                                # noqa: BLE001
+            raise PolicyError(f"{type(e).__name__}: {e}") from None
+        u = llm.last_usage()
+        self.spent["calls"] += 1
+        if u:
+            self.spent["input"] += u.get("input", 0)
+            self.spent["output"] += u.get("output", 0)
+        return self._parse(raw)
+
+    def _parse(self, raw: str | None) -> dict:
+        """A model reply is untrusted input: it may be prose, a fence, an array,
+        or a tool call with a non-object `args`. Degrade to a final answer
+        instead of letting the harness die on a KeyError, but count it."""
+        try:
+            out = json.loads(raw or "")
+        except (json.JSONDecodeError, TypeError):
+            self.degraded += 1
             return {"final": "抱歉，我暂时无法处理。"}
-        return out if isinstance(out, dict) else {"final": "抱歉，我暂时无法处理。"}
+        if not isinstance(out, dict):
+            self.degraded += 1
+            return {"final": "抱歉，我暂时无法处理。"}
+        if "final" in out:
+            return {"final": str(out["final"])}
+        if "tool" in out:
+            args = out.get("args")
+            if args is None:
+                args = {}
+            elif not isinstance(args, dict):
+                # e.g. {"tool": "get_order", "args": "O1001"}
+                args = {"order_id": str(args)} if str(out["tool"]).endswith(
+                    "_order") else {}
+            return {"tool": str(out["tool"]), "args": args}
+        self.degraded += 1
+        return {"final": "抱歉，我暂时无法处理。"}
 
     def compose(self, observations: list) -> str:
         last = observations[-1] if observations else None
@@ -195,4 +253,6 @@ class LLMPolicy:
 def build(name: str | None = None, session: dict | None = None):
     import os
     name = (name or os.environ.get("RRSI_CS_POLICY") or "scripted").lower()
-    return LLMPolicy(session) if name == "llm" else ScriptedPolicy(session)
+    if name == "llm":
+        return LLMPolicy(session, model=os.environ.get("RRSI_CS_MODEL") or None)
+    return ScriptedPolicy(session)

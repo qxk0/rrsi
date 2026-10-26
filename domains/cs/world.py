@@ -92,15 +92,16 @@ class World:
         self.vouchers = {}
         self.flaky = dict(flaky or {})          # tool -> calls left that fail
         self.calls = 0
+        self._args = None                        # args of the call in flight
         self.audit = []                          # (tool, args, ok, code)
 
     # ------------------------------------------------------------- helpers --
     def _fail(self, tool, code, message, **hint):
-        self.audit.append((tool, None, False, code))
+        self.audit.append((tool, self._args, False, code))
         return {"ok": False, "code": code, "message": message, "hint": hint or None}
 
     def _ok(self, tool, data):
-        self.audit.append((tool, None, True, None))
+        self.audit.append((tool, self._args, True, None))
         return {"ok": True, "data": data}
 
     @property
@@ -137,6 +138,7 @@ class World:
     def call(self, name: str, args: dict | None = None) -> dict:
         args = args or {}
         self.calls += 1
+        self._args = dict(args)
         if self.flaky.get(name, 0) > 0:
             self.flaky[name] -= 1
             return self._fail(name, "TRANSIENT", "上游服务超时，请重试", retry=True)

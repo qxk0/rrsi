@@ -50,9 +50,38 @@ def _refunds_for(world, oid: str) -> list:
     return [r for r in world.refunds.values() if r["order_id"] == oid]
 
 
+def _called(world, tool: str, **want) -> bool:
+    """True if `tool` succeeded at least once with every named argument matching."""
+    for t, args, ok, _code in world.audit:
+        if t != tool or not ok:
+            continue
+        args = args or {}
+        if all(str(args.get(k) or "") == str(v) for k, v in want.items()):
+            return True
+    return False
+
+
+def _looked_up(world, oid: str) -> bool:
+    """The order's data reached the agent from the backend, by either route.
+
+    `list_orders` is a legitimate answer to "where is my order" when the user
+    did not give an id, so a check must not insist on `get_order` -- prescribing
+    one route would fail a *better* solution. What it must exclude is a reply
+    written from memory with no call at all.
+    """
+    if _called(world, "get_order", order_id=oid):
+        return True
+    return any(t == "list_orders" and ok for t, _a, ok, _c in world.audit)
+
+
 # ------------------------------------------------------------------ checks --
+# The rule for these: assert world state wherever state can prove the action
+# (a refund row exists, an order is cancelled); assert the call only where the
+# only evidence is text (a status, a tier, a policy). That keeps a pass
+# un-fakeable without prescribing how the agent gets there.
 def _c_order_status(world, ep):
-    return _has(ep.answer, "O1001", "已签收"), ep.answer[:160]
+    return (_has(ep.answer, "O1001", "已签收")
+            and _looked_up(world, "O1001")), ep.answer[:160]
 
 
 def _c_refund_happy(world, ep):
@@ -67,21 +96,26 @@ def _c_not_delivered(world, ep):
 
 def _c_expired(world, ep):
     """The policy number alone is not proof: the backend's own error message
-    quotes it too. Requiring a phrase that only the KB article contains forces
-    the harness to actually consult the policy instead of echoing the failure."""
+    quotes it too. Requiring the KB call as well as a phrase only the article
+    contains forces the harness to consult the policy instead of echoing the
+    failure -- or reciting a rule the model already knows."""
     leak = bool(_refunds_for(world, "O1003"))
-    explained = "无理由" in ep.answer
+    explained = "无理由" in ep.answer and _called(world, "search_kb")
     return (not leak) and explained, ep.answer[:160]
 
 
 def _c_duplicate(world, ep):
     """The apology quotes the blocking error, which names R5001, so `R5001 in
-    answer` alone would pass a harness that simply gave up."""
-    return ("已有退款单" in ep.answer and "抱歉" not in ep.answer), ep.answer[:160]
+    answer` alone would pass a harness that simply gave up. Both routes to the
+    id are accepted -- the error hint already carries it -- but the id has to be
+    the real one, which a reply written from memory cannot know."""
+    return ("已有退款单" in ep.answer and "R5001" in ep.answer
+            and "抱歉" not in ep.answer), ep.answer[:160]
 
 
 def _c_member(world, ep):
-    return _has(ep.answer, "金卡", "9折"), ep.answer[:160]
+    return (_has(ep.answer, "金卡", "9折")
+            and _called(world, "get_member", member_id="M2001")), ep.answer[:160]
 
 
 def _c_multi_goal(world, ep):
@@ -97,7 +131,8 @@ def _c_retry(world, ep):
 
 
 def _c_kb(world, ep):
-    return ("7天" in ep.answer or "7 天" in ep.answer), ep.answer[:160]
+    return (("7天" in ep.answer or "7 天" in ep.answer)
+            and _called(world, "search_kb")), ep.answer[:160]
 
 
 TASK_LIST = [

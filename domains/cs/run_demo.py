@@ -66,6 +66,14 @@ def ensure_repo() -> bool:
         print("[demo] domains/cs/harness is not committed; commit it first:\n"
               "       git add -A && git commit -m 'cs domain'")
         return False
+    dirty = _git("status", "--porcelain", "--", "domains/cs/harness").stdout.strip()
+    if dirty:
+        # Candidates are checked out from a commit, so a dirty harness is not a
+        # candidate -- it is silently ignored, and the run measures the last
+        # commit instead of the edit you are looking at.
+        print("[demo] domains/cs/harness has uncommitted changes; they would be\n"
+              "       ignored because candidates come from a commit:\n" + dirty)
+        return False
     return True
 
 
