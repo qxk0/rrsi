@@ -210,6 +210,24 @@ never reads a trajectory format or a benchmark directory itself.
 python3 -m pytest tests            # or: python3 tests/test_core.py
 ```
 
+### Offline end-to-end check
+
+`domains/mock` is a self-contained instance that runs one `baseline` and two full
+rounds of Algorithm 1 + Algorithm 2 with no API key, no container and no
+benchmark download. It exercises the real machinery — git worktrees per
+candidate, the critic screen, resume-safe trial files, the noise-adjusted floor,
+the cost rule, history attribution, fast-forwarding `evolve/<domain>` — with the
+model roles scripted by `domains/mock/fake_llm.py`.
+
+```bash
+python3 domains/mock/run_demo.py            # ~10s, ends in PASS
+python3 rrsi.py --domain mock status        # inspect the frontier it produced
+```
+
+It validates plumbing, not the paper's results. See
+[`domains/mock/README.md`](domains/mock/README.md) for what each round
+demonstrates and which artifact each of the seven steps leaves behind.
+
 ## 🙏 Acknowledgements
 
 The starting harnesses are the Terminus-2 agent from [harbor](https://github.com/laude-institute/harbor) and the react_toolbelt agent and runner from [archipelago](https://github.com/Mercor-Intelligence/archipelago). The instances evaluate on [Terminal-Bench](https://github.com/harbor-framework/terminal-bench), [SWE-bench Verified](https://github.com/SWE-bench/SWE-bench), [Harvey LAB](https://github.com/harveyai/harvey-labs), [JobBench](https://github.com/Job-Bench/job-bench-eval), [GDPval](https://openai.com/index/gdpval/), [APEX-Agents](https://www.mercor.com/apex/apex-agents-leaderboard/), [EngDesign](https://github.com/AGI4Engineering/EngDesign) and [Frontier-Eng](https://github.com/Einsia/Frontier-Engineering).

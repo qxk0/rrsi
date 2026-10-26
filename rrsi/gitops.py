@@ -65,7 +65,18 @@ def rev(cwd, ref: str) -> str:
 
 
 def tree_hash(cwd, ref: str, path: str) -> str:
-    return git(cwd, "rev-parse", f"{ref}:{path}").stdout.strip()[:12]
+    """Tree hash of `path` at `ref`, e.g. "1a2b3c4d5e6f".
+
+    Raises when the lookup fails. Returning stdout blindly would hand back the
+    argument git echoed on error (or an empty string), and the frontier would
+    then record a value that looks like a hash and only surfaces much later as
+    an inexplicable "harness tree != frontier" mismatch.
+    """
+    r = git(cwd, "rev-parse", f"{ref}:{path}")
+    if r.returncode != 0:
+        raise RuntimeError(f"git rev-parse {ref}:{path} failed in {cwd}: "
+                           f"{r.stderr.strip()[-400:]}")
+    return r.stdout.strip()[:12]
 
 
 def branch_exists(cwd, name: str) -> bool:

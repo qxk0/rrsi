@@ -31,9 +31,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +42,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(HERE))
 
 import fake_llm                                       # noqa: E402
+from rrsi import gitops                               # noqa: E402
 from rrsi.config import RRSIConfig                    # noqa: E402
 from rrsi.domain import load_domain                   # noqa: E402
 from rrsi.loop import Run                             # noqa: E402
@@ -68,10 +69,19 @@ def ensure_repo() -> None:
 
 
 def reset_state() -> None:
+    """Start a clean run WITHOUT deleting anything: the previous state is moved
+    aside under runs/, so it stays inspectable and the demo never destroys the
+    evidence of an earlier attempt."""
     state = RUNS / "mock"
     if state.exists():
-        shutil.rmtree(state)
-        print(f"[demo] removed {state.relative_to(ROOT)}")
+        stamp = time.strftime("%H%M%S")
+        dest = RUNS / f"mock.archived-{stamp}"
+        n = 1
+        while dest.exists():
+            dest = RUNS / f"mock.archived-{stamp}-{n}"
+            n += 1
+        state.rename(dest)
+        print(f"[demo] archived the previous state to {dest.relative_to(ROOT)}")
     _git("worktree", "prune")
     for branch in [BRANCH] + _git("branch", "--list", "mock/*").stdout.split():
         _git("branch", "-D", branch)
@@ -171,6 +181,16 @@ def main() -> int:
         hit = want in outcomes
         ok &= hit or want == "LOST"
         print(f"  {'ok  ' if hit else 'note'} {msg} ({want})")
+    # Regression guard for the Windows bug this demo surfaced: a backslash tree
+    # path used to fail silently and be recorded as a bogus hash.
+    try:
+        gitops.tree_hash(ROOT, BRANCH, r"domains\mock\harness")
+    except RuntimeError:
+        print("  ok   tree_hash rejects a backslash tree path instead of "
+              "returning an echoed argument")
+    else:
+        ok = False
+        print("  FAIL tree_hash silently accepted a backslash tree path")
     for path in ("frontier.json", "history.jsonl", "r0/decisions.json",
                  "r1/decisions.json"):
         exists = (RUNS / "mock" / path).exists()

@@ -48,7 +48,7 @@ after evaluating variant A reuses A's eval.json when re-run.
 from __future__ import annotations
 
 import json
-import os
+import posixpath
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -86,7 +86,11 @@ class Run:
         self.attribution_path = self.runs / "attribution.jsonl"
         self.history = History(self.runs / "history.jsonl")
         self.branch = f"evolve/{domain.name}"
-        self.harness_rel = os.path.normpath(f"domains/{domain.name}/{domain.harness_path}")
+        # Always a forward-slash path: this string is handed to git as
+        # `<rev>:<path>` (tree lookup), where a Windows backslash is read
+        # literally and the lookup fails. posixpath collapses the `..` in the
+        # domains that point their harness_path outside their own directory.
+        self.harness_rel = posixpath.normpath(f"domains/{domain.name}/{domain.harness_path}")
         for d in (self.runs, self.jobs, self.wt_root, self.runs / "logs"):
             d.mkdir(parents=True, exist_ok=True)
 
