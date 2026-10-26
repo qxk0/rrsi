@@ -244,6 +244,20 @@ class LLMPolicy:
             names = self.spent.setdefault("served", [])
             if served not in names:
                 names.append(served)
+        # One record per call, not per episode. The report only needs the set of
+        # names, but a reconciliation against a provider's request log needs the
+        # whole row: which id was asked for, which answered, the response id to
+        # match on, why it stopped, and the `usage` object exactly as sent --
+        # including any field this code does not know about. Dropping the
+        # unknown fields here would make "the provider never reported reasoning
+        # tokens" indistinguishable from "the provider reported them under a
+        # name we did not read".
+        meta = llm.last_meta() or {}
+        if meta:
+            row = {k: meta[k] for k in
+                   ("requested", "served", "id", "finish", "fp", "usage_raw")
+                   if meta.get(k) is not None}
+            self.spent.setdefault("evidence", []).append(row)
         return self._parse(raw)
 
     def _parse(self, raw: str | None) -> dict:

@@ -287,26 +287,83 @@ past spend"), `a money cap without a price is refused`.
 that it prices the run rather than limiting it. A cap that cannot be evaluated
 is not a cap, so `--max-usd` without a price exits 3 before anything loads.
 
+The report then keeps **three** money claims apart, because they are computed
+from different inputs and only the last one is an invoice:
+
+| line | inputs | could be wrong because |
+|---|---|---|
+| `reserved_usd` | est. input + full `max_tokens`, at the configured prices | the estimator, the output ceiling, the price |
+| `settled_estimated` | provider token counts × configured prices | the price, an unmodelled cache discount, reasoning billed separately |
+| `provider_billed_usd` | the provider's page | nothing — it *is* the bill, or it is `unknown` |
+
+`--billed-usd` turns the third line from `unknown` into a difference against the
+second. Without it the report prints `unknown` and says so; substituting the
+estimate would be the one error that looks like a fact.
+
+### Two ways the cap could still overspend, and what is done about each
+
+**A duplicate start.** Two probes on the same experiment both read the journal,
+both see the same spent total, and both conclude the whole cap is theirs — a cap
+per process reached by a different route than the restart bug. Fixed without a
+lock: `Ledger.guard` re-reads the shared journal before every request and takes
+`max(memory, disk)`, so another process's reservation is honoured. That shrinks
+the window from one run to one request, and the report states the residual —
+two processes reaching the guard in the same millisecond can each be authorised
+one request, so the overshoot is bounded by *one request per concurrent process*,
+not by zero. A lock file was rejected on purpose: it has a lifetime problem after
+`kill -9`, and a stale one can wedge the probe for a failure mode that is already
+bounded.
+
+**A torn journal line.** Every write is one complete line followed by `fsync`, so
+an append cannot damage an earlier line — but a process killed mid-write leaves a
+half line at the tail. Skipping it would be the one direction that *loosens* the
+cap: that request was very likely sent. So a bad line at the end of the file is
+counted as a reservation of unknown size (the call cap tightens by one; its
+tokens cannot be recovered, so the token total is a floor rather than a fit), and
+the report prints how many. A bad line *not* at the end cannot come from a crash,
+so it is counted separately rather than silently charged.
+
 ### Which model answered is a different question from which model you asked for
 
 The probe printed `model: deepseek-flash` because that is what was configured. A
 compatible endpoint can serve an alias, pin another version, or route by load,
 and every per-token price quoted for the run belongs to the model that actually
 answered. `response.model` — read off the reply body, no dashboard needed — is
-now recorded per episode (`policy_tokens.served`), carried on the journal's
-settle lines, and printed beside the requested id:
+now recorded per episode and printed beside the requested id:
 
 ```
 served model: someone-elses-model  (requested deepseek-flash)
   ! the endpoint did not serve the id that was requested. ...
 ```
 
-When the reply carries no `model` field the report says "an assumption, not an
-observation" rather than repeating the configured name. `tests/test_llm_backend.py`
-also asserts the meta is cleared per call, so a reply that omits the field cannot
-inherit the previous call's model.
+Four fields, one row per call, because the useful reconciliation is per request
+rather than per run (`policy_tokens.evidence`, carried onto the journal's settle
+lines):
 
-### `domains/cs/caliber.py` — the two facts a usage page settles and `usage` does not
+| field | what it can prove |
+|---|---|
+| `requested` | the id this call asked for |
+| `served` | the endpoint's `model` field — its claim about its own id |
+| `id` | the response id, to match against a provider-side request log |
+| `finish` / `fp` | why it stopped; `system_fingerprint` when the provider uses one |
+| `usage_raw` | the `usage` object verbatim, including fields this code does not read |
+
+Three limits stated rather than implied:
+
+* `served` never falls back. A reply without `model` leaves the key absent and
+  the report says "an assumption, not an observation"; inheriting the previous
+  call's id would be the same error as echoing the configured one.
+* `usage_raw` exists because `last_usage()` maps known fields and drops the rest.
+  "The provider never reported reasoning tokens" and "the provider reported them
+  under a name we do not read" would otherwise look identical.
+* even an exact match proves only what the interface declares about its own id.
+  The deployment behind it, its price and the final bill are separate facts,
+  settled by the provider's page — not by this field.
+
+`tests/test_llm_backend.py` also asserts the meta is cleared per call, so a reply
+that omits the field cannot inherit the previous call's model.
+
+### `domains/cs/caliber.py` — an interface observation, not a conclusion
 
 Two requests, bounded at 3 calls, that turn the remaining unknowns into
 observations:
@@ -314,18 +371,24 @@ observations:
 1. **Where reasoning tokens live.** `completion_tokens` and
    `completion_tokens_details.reasoning_tokens` are reported side by side and the
    API never says whether the second is inside the first. The probe asks a
-   question with a long derivation and a two-token answer, so the two hypotheses
+   question with a long derivation and a two-token answer, so the two readings
    ("completion − visible ≈ reasoning" vs "≈ 0") are an order of magnitude apart
-   and a rough tokenizer can still tell them apart. `classify()` is the pure
-   function, unit-tested on all four outcomes including "ambiguous → do not
-   guess".
+   and a rough tokenizer can still separate them.
+
+   But `T_completion − T_visible ≠ T_reasoning`: visible characters are not
+   tokens, hidden and format tokens sit in the gap, and a provider may bill
+   reasoning on a line of its own whatever `completion_tokens` does. So
+   `classify()` returns a **lean** — `leans_inside` / `leans_outside` /
+   `unconfirmed` / `unreported` — and the output says "an interface observation,
+   not a proof". Only the provider's page turns a lean into a fact.
 2. **Whether prefix caching is reported.** The same system block twice: if
    `cached_tokens` never appears, every cache saving in the budget is a hope.
+   Cached tokens are recorded beside `prompt_tokens` and **never subtracted** from
+   it — the discount rate is the provider's rule, not an arithmetic fact.
 
-It also prints the raw `usage` JSON verbatim, so the numbers can be matched
-against the provider's dashboard without re-deriving anything, and prices the run
-**both ways** when reasoning tokens are present rather than picking the
-flattering reading.
+It prints the raw `usage` object verbatim and prices both readings rather than
+picking the flattering one; when the page matches neither, the instruction is to
+call the price unresolved rather than adjust it until it fits.
 
 ### The estimate is not the invoice
 

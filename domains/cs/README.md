@@ -230,11 +230,23 @@ between them and warns when the input estimator **undercounts** — the one
 direction in which the token cap silently loosens. Neither is an invoice;
 reconcile against the provider's usage page.
 
+Money is reported as **three** claims, never as one:
+
+| line | what it is | where it comes from |
+|---|---|---|
+| `reserved_usd` | worst case the guard authorised against (est. input + full `max_tokens`) | our arithmetic, before the request |
+| `settled_estimated` | token counts × configured prices | the endpoint's counters, our prices |
+| `provider_billed_usd` | the invoice | the provider's page — `unknown` until you pass `--billed-usd` |
+
+The third line says `unknown` on purpose. An estimate substituted for an invoice
+is the most expensive kind of misreport, because it looks like a fact.
+
 `tests/test_cs_probe_budget.py` proves the properties that could each look right
 and still spend money — nothing is sent, nothing is retried, nothing is recorded
-as a trial, no restart resets the budget, and the amount is capped in dollars as
-well as tokens — by counting HTTP requests on a fake endpoint (137 checks,
-offline).
+as a trial, no restart resets the budget, a torn journal tail is charged instead
+of skipped, two processes do not each get the whole budget, and the amount is
+capped in dollars as well as tokens — by counting HTTP requests on a fake
+endpoint (156 checks, offline).
 
 The ten hand-written tickets are a **smoke test of the plumbing**, not an effect
 size. If the two arms tie, the result is not "the harness is useless": the

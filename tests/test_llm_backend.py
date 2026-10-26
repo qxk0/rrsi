@@ -306,7 +306,12 @@ def test_the_served_model_is_read_from_the_reply():
                       "choices": [{"message": {"role": "assistant",
                                                "content": "OK"},
                                    "finish_reason": "stop"}],
-                      "usage": {"prompt_tokens": 11, "completion_tokens": 2}}),
+                      "usage": {"prompt_tokens": 11, "completion_tokens": 2,
+                                "completion_tokens_details":
+                                    {"reasoning_tokens": 1},
+                                "prompt_tokens_details":
+                                    {"cached_tokens": 4},
+                                "something_new": {"sub": 1}}}),
                (200, {"id": "chatcmpl-2",
                       "choices": [{"message": {"role": "assistant",
                                                "content": "OK"},
@@ -318,10 +323,16 @@ def test_the_served_model_is_read_from_the_reply():
             llm.generate("hi", max_retries=1, max_tokens=8)
             meta = llm.last_meta()
             assert meta["served"] == "served-x", meta
+            assert meta["requested"] == "asked-x", meta
             assert meta["finish"] == "stop", meta
             assert meta["fp"] == "fp_1", meta
             assert meta["id"] == "chatcmpl-1", meta
             assert llm.last_usage()["input"] == 11, llm.last_usage()
+            # The raw object keeps what the mapper drops: a breakdown under a
+            # field nobody predicted must still be readable afterwards.
+            raw = meta["usage_raw"]
+            assert raw["completion_tokens_details"]["reasoning_tokens"] == 1, raw
+            assert raw["something_new"] == {"sub": 1}, raw
 
             # A reply that omits `model` must leave nothing behind: reporting
             # the previous call's model for this one would be the same class of
@@ -329,6 +340,7 @@ def test_the_served_model_is_read_from_the_reply():
             llm.generate("hi", max_retries=1, max_tokens=8)
             meta = llm.last_meta() or {}
             assert "served" not in meta, meta
+            assert meta["requested"] == "asked-x", meta
             assert meta["finish"] == "stop", meta
 
             e = dict(os.environ)

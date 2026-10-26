@@ -103,17 +103,29 @@ class Journal:
         """
         total = {"calls": 0, "est_in": 0.0, "est_out": 0.0, "usd": 0.0,
                  "in": 0, "out": 0, "cached": 0, "reasoning": 0,
-                 "reserved_calls": 0, "settled_calls": 0, "bad": 0}
+                 "reserved_calls": 0, "settled_calls": 0, "bad": 0, "torn": 0}
         if not self.path.exists():
             return total
-        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = line.strip()
-            if not line:
-                continue
+        lines = [ln.strip() for ln in
+                 self.path.read_text(encoding="utf-8",
+                                     errors="replace").splitlines()]
+        lines = [ln for ln in lines if ln]
+        for i, line in enumerate(lines):
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
-                total["bad"] += 1          # torn line: skip, do not fail the run
+                # A torn line can only be the *tail*: every write is one
+                # complete line followed by fsync, so an append cannot damage an
+                # earlier one. A tail that fails to parse is a request whose
+                # reservation was being written when the process died, so it is
+                # counted as an unmeasured reservation rather than dropped --
+                # dropping it would be the one error direction that loosens the
+                # cap instead of tightening it. Mid-file damage is something
+                # else (a hand edit, an older format): counted separately, not
+                # silently charged.
+                total["bad"] += 1
+                if i == len(lines) - 1:
+                    total["torn"] += 1
                 continue
             if exp is not None and rec.get("exp") != exp:
                 continue
@@ -140,15 +152,19 @@ class Journal:
                 out.append(rec)
         return out
 
-    def served_models(self, exp: str | None = None) -> list[str]:
-        """Every model id a reply claimed to be, in first-seen order.
+    def models(self, exp: str | None = None) -> tuple[list[str], list[str]]:
+        """(requested, served) model ids seen in this experiment's settle lines.
 
-        Read from the settle lines, so a resumed process still knows what
-        answered the part of the experiment that ran before it existed.
+        Read from disk so a resumed process still knows what answered the part of
+        the experiment that ran before it existed. Two separate lists: the id we
+        asked for is an input to the measurement, the id that answered is an
+        observation, and collapsing them into one "model" field is how a report
+        ends up confirming the name it was configured with.
         """
-        out: list[str] = []
+        asked: list[str] = []
+        served: list[str] = []
         if not self.path.exists():
-            return out
+            return asked, served
         for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 rec = json.loads(line)
@@ -156,10 +172,16 @@ class Journal:
                 continue
             if exp is not None and rec.get("exp") != exp:
                 continue
+            for row in rec.get("evidence") or []:
+                a, s = row.get("requested"), row.get("served")
+                if a and a not in asked:
+                    asked.append(a)
+                if s and s not in served:
+                    served.append(s)
             for mid in rec.get("served") or []:
-                if mid not in out:
-                    out.append(mid)
-        return out
+                if mid not in served:
+                    served.append(mid)
+        return asked, served
 
     def append(self, rec: dict) -> None:
         rec = dict(rec)
@@ -210,20 +232,77 @@ class Ledger:
                          + float(before.get("est_out") or 0),
                          "usd": float(before.get("usd") or 0.0),
                          "in": int(before.get("in") or 0),
-                         "out": int(before.get("out") or 0)}
-        self.calls = int(before.get("calls") or 0)
-        self.est_in = float(before.get("est_in") or 0)
-        self.est_out = float(before.get("est_out") or 0)
-        self.est_usd = float(before.get("usd") or 0.0)
-        self.actual_in = int(before.get("in") or 0)
-        self.actual_out = int(before.get("out") or 0)
-        self.cached = int(before.get("cached") or 0)
-        self.reasoning = int(before.get("reasoning") or 0)
-        self.reserved_calls = int(before.get("reserved_calls") or 0)
-        self.settled_calls = int(before.get("settled_calls") or 0)
-        self.served: list[str] = (journal.served_models(exp)
-                                  if (journal and exp and not reset) else [])
+                         "out": int(before.get("out") or 0),
+                         "torn": int(before.get("torn") or 0)}
+        self.calls = 0
+        self.est_in = 0.0
+        self.est_out = 0.0
+        self.est_usd = 0.0
+        self.actual_in = 0
+        self.actual_out = 0
+        self.cached = 0
+        self.reasoning = 0
+        self.reserved_calls = 0
+        self.settled_calls = 0
+        self.torn = 0
+        if before:
+            self._absorb(before)
+        self.asked: list[str] = []
+        self.served: list[str] = []
+        if journal and exp and not reset:
+            self.asked, self.served = journal.models(exp)
         self.stopped: str | None = None
+
+    def _absorb(self, t: dict) -> None:
+        """Fold the journal's totals in, never downward.
+
+        `max` per field rather than assignment: while this process runs it is the
+        only writer of its own counters, but it is not the only writer of the
+        file. Taking the larger of memory and disk means a reservation that
+        another process wrote is honoured even if this process had already read
+        the file and moved on.
+
+        A torn tail is a request whose reservation never finished being written.
+        Its size is unknown, so it is counted as a *reservation* and not as
+        tokens: the call cap tightens by one, the token cap does not silently
+        gain room. This is the one place where an unknown has to become a number,
+        and it becomes the smallest number that is certainly safe.
+        """
+        self.calls = max(self.calls, int(t.get("calls") or 0))
+        self.est_in = max(self.est_in, float(t.get("est_in") or 0))
+        self.est_out = max(self.est_out, float(t.get("est_out") or 0))
+        self.est_usd = max(self.est_usd, float(t.get("usd") or 0))
+        self.actual_in = max(self.actual_in, int(t.get("in") or 0))
+        self.actual_out = max(self.actual_out, int(t.get("out") or 0))
+        self.cached = max(self.cached, int(t.get("cached") or 0))
+        self.reasoning = max(self.reasoning, int(t.get("reasoning") or 0))
+        self.torn = max(self.torn, int(t.get("torn") or 0))
+        self.reserved_calls = max(
+            self.reserved_calls,
+            int(t.get("reserved_calls") or 0) + int(t.get("torn") or 0))
+        self.settled_calls = max(self.settled_calls,
+                                 int(t.get("settled_calls") or 0))
+
+    def refresh(self) -> None:
+        """Re-read the shared journal before deciding, not just at startup.
+
+        Two probes started against the same experiment read the journal, both
+        see the same spent total, and both conclude the whole cap is theirs --
+        the same failure as a cap that resets per process, reached by a different
+        route. Re-reading inside the guard shrinks that window from one run to
+        one request, and needs no lock: a lock file has a lifetime problem (who
+        removes it after a kill -9) and a stale one can wedge the probe, while an
+        append-only file has neither.
+
+        It is not atomic. Two processes reaching the guard in the same
+        millisecond can each be authorised one request before either reservation
+        lands, so the overshoot is bounded by *one request per concurrent
+        process*, not by zero. The report says so; claiming otherwise would be
+        exactly the kind of guarantee this file exists to avoid making.
+        """
+        if not self.journal or not self.exp:
+            return
+        self._absorb(self.journal.totals(self.exp))
 
     @property
     def unsettled(self) -> int:
@@ -241,6 +320,7 @@ class Ledger:
     def guard(self, info: dict) -> None:
         if self.stopped:
             raise llm.BudgetExceeded(self.stopped)
+        self.refresh()          # what *every* process has reserved, not just me
         pin = est_tokens(info["system"]) + est_tokens(info["prompt"])
         pout = float(info["max_tokens"])
         usd = self.price(pin, pout)
@@ -286,13 +366,25 @@ class Ledger:
         for mid in (usage.get("served") or []):
             if mid not in self.served:
                 self.served.append(mid)
+        # The per-call rows travel with the settlement: a reconciliation against
+        # a provider's request log needs the response id and the raw `usage`
+        # object, and reconstructing those later from a total is impossible.
+        ev = list(usage.get("evidence") or [])
+        for row in ev:
+            a = row.get("requested")
+            if a and a not in self.asked:
+                self.asked.append(a)
+            s = row.get("served")
+            if s and s not in self.served:
+                self.served.append(s)
         if self.journal:
             self.journal.append({"ev": "settle", "exp": self.exp, "n": n,
                                  "in": int(usage.get("input") or 0),
                                  "out": int(usage.get("output") or 0),
                                  "cached": int(usage.get("cached") or 0),
                                  "reasoning": int(usage.get("reasoning") or 0),
-                                 "served": list(usage.get("served") or [])})
+                                 "served": list(usage.get("served") or []),
+                                 "evidence": ev})
 
 
 def est_tokens(s: str) -> float:
@@ -503,6 +595,10 @@ def main() -> int:
                          "experiment, checked before each request. Needs "
                          "--price-in/--price-out; it is a separate constraint "
                          "from --max-tokens, not a conversion of it")
+    ap.add_argument("--billed-usd", type=float, default=None,
+                    help="what the provider's usage page says this experiment "
+                         "cost. Supplying it turns 'provider_billed_usd: "
+                         "unknown' into a reconciliation and a difference")
     ap.add_argument("--dry-run", action="store_true",
                     help="scripted brain, zero spend; validates the pipeline")
     ap.add_argument("--confirm", action="store_true",
@@ -852,7 +948,9 @@ def main() -> int:
         if all_time:
             print(f"  journal total, all experiments: {all_time['calls']:,} calls"
                   f" (in {all_time['in']:,} out {all_time['out']:,})"
-                  + (f", {all_time['bad']} unreadable line(s) skipped"
+                  + (f", {all_time['bad']} unreadable line(s): {all_time['torn']} "
+                     f"at the tail (charged), {all_time['bad'] - all_time['torn']} "
+                     f"elsewhere (not charged)"
                      if all_time.get("bad") else ""))
 
         print(f"\nbill across measured trials: in {billed_in:,} out {billed_out:,}"
@@ -872,6 +970,12 @@ def main() -> int:
             print("    these may have been processed server-side even though the "
                   "client saw a timeout; check the provider's request log before "
                   "trusting any per-ticket average")
+        if ledger.torn:
+            print(f"  {ledger.torn} unreadable line(s) at the END of the spend "
+                  f"journal: counted as reservation(s) of unknown size. The call "
+                  f"cap tightens by one each; their tokens cannot be recovered, "
+                  f"so the token total is a floor rather than a fit. A crash "
+                  f"during a write is the usual cause.")
 
         # The provider's number, not ours. Two things it can tell us that the
         # guard cannot: whether the input estimator is optimistic (which would
@@ -908,12 +1012,15 @@ def main() -> int:
         asked = model or "(dry run)"
         if ledger.served:
             print(f"\nserved model: {', '.join(ledger.served)}  "
-                  f"(requested {asked})")
+                  f"(requested {', '.join(ledger.asked) or asked})")
             if model and any(m != model for m in ledger.served):
                 print("  ! the endpoint did not serve the id that was requested. "
                       "Prices, context window and even tokenisation can differ "
                       "per served model, so check the provider's dashboard for "
                       "this exact id before trusting any cost figure here.")
+            print("  this is what the endpoint says about its own id. It is not "
+                  "proof of the deployment behind it, its price, or the bill: "
+                  "those are only settled by the provider's usage page.")
         elif not args.dry_run:
             if ledger.calls:
                 print(f"\nserved model: the reply carried no `model` field, so "
@@ -924,26 +1031,47 @@ def main() -> int:
                       f"(every trial was reused) and no earlier trial recorded "
                       f"one; {asked} is an assumption")
 
-        if args.price_in or args.price_out:
-            usd_total = ((billed_in + orphan_in) * args.price_in
-                         + (billed_out + orphan_out) * args.price_out) / 1e6
-            print(f"\n  ~{usd(usd_total)} at ${args.price_in}/M in, "
-                  f"${args.price_out}/M out (from provider token counts, before "
-                  f"any cache discount)")
+        # Three different claims about money, kept apart because they are
+        # computed from different inputs and only one of them is the provider's
+        # own number. Without prices there is nothing to price, but the third
+        # line still matters: unknown is a legitimate value and a fabricated one
+        # is not.
+        settled_est = ((billed_in + orphan_in) * args.price_in
+                       + (billed_out + orphan_out) * args.price_out) / 1e6
+        if args.price_in or args.price_out or args.billed_usd:
+            print(f"\nmoney, three different claims"
+                  + (f" (at ${args.price_in}/M in, ${args.price_out}/M out)"
+                     if args.price_in or args.price_out else ""))
+            print(f"  reserved_usd        {usd(ledger.est_usd):<12} what the "
+                  f"guard authorised against: est. input + full max_tokens per "
+                  f"call. This is the cap's unit, not a forecast")
+            print(f"  settled_estimated   {usd(settled_est):<12} provider token "
+                  f"counts x the configured prices, before any cache discount")
+            if args.billed_usd:
+                print(f"  provider_billed_usd {usd(args.billed_usd):<12} as read "
+                      f"off the provider's page (supplied by --billed-usd)")
+                print(f"  difference: {usd(args.billed_usd - settled_est)} -- a "
+                      f"gap here is information: wrong price, a cache discount "
+                      f"not modelled, or reasoning tokens billed separately")
+            else:
+                print(f"  provider_billed_usd unknown      NOT RECONCILED. Read "
+                      f"it off the provider's usage page and pass --billed-usd; "
+                      f"until then no cost figure here is the invoice")
             if ledger.reasoning:
                 # Whether a reasoning token is already inside `completion_tokens`
                 # is a provider-specific fact this run cannot observe. Rather
                 # than pick the flattering reading, price both: the gap is the
                 # size of the error a wrong assumption would buy.
-                alt = ((billed_in + orphan_in) * args.price_in
-                       + (billed_out + orphan_out + ledger.reasoning)
-                       * args.price_out) / 1e6
-                print(f"  if reasoning tokens are billed ON TOP of "
-                      f"completion_tokens: ~{usd(alt)} "
-                      f"({ledger.reasoning:,} extra output tokens). The two "
-                      f"readings differ by {usd(alt - usd_total)}; until the "
-                      f"provider's usage page says which, the higher one is the "
-                      f"safe one.")
+                alt = settled_est + ledger.reasoning * args.price_out / 1e6
+                print(f"  reasoning tokens ({ledger.reasoning:,}) are priced "
+                      f"inside completion_tokens above; if the provider bills "
+                      f"them on top, add {usd(alt - settled_est)} "
+                      f"({usd(alt)} total). Until the page says which, the "
+                      f"higher figure is the safe one.")
+            if ledger.cached:
+                print(f"  cache: {ledger.cached:,} input tokens were reported as "
+                      f"cache hits and are NOT deducted here -- the discount "
+                      f"rate is the provider's claim, not this file's.")
     if aborted:
         print(f"\nABORTED: {aborted}")
         if in_flight:

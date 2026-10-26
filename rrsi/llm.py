@@ -123,10 +123,20 @@ def last_meta() -> dict | None:
     """The last reply's own account of itself, or None if it said nothing.
 
     Keys are present only when the endpoint sent them:
-      `served`  the `model` field of the response -- what actually answered
-      `finish`  `finish_reason`; "length" means the reply was cut off
-      `fp`      `system_fingerprint`, when the provider uses one
-      `id`      the response id, for matching against a provider-side log
+      `requested` the id this call asked for -- always present, and always about
+                  *this* call, so `served` can never be mistaken for it
+      `served`    the `model` field of the response -- what the endpoint says
+                  answered. It is the endpoint's claim about its own id, not
+                  proof of the deployment behind it, its price, or the final bill
+      `finish`    `finish_reason`; "length" means the reply was cut off
+      `fp`        `system_fingerprint`, when the provider uses one
+      `id`        the response id, for matching against a provider-side log
+      `usage_raw` the `usage` object exactly as received, unknown fields and all
+
+    `usage_raw` exists because `last_usage()` maps the fields this code knows
+    about and drops the rest. A provider that reports a breakdown under a name
+    nobody anticipated would look like a provider that reported nothing, and the
+    only place that can be noticed later is the raw object.
     """
     m = getattr(_meta, "value", None)
     return dict(m) if m else None
@@ -273,10 +283,15 @@ def _call_vertex(idx: int, mdl: str, sys_prompt: str, prompt: str,
     if temperature is not None:
         kwargs["temperature"] = temperature
     resp = _vertex_client(idx).messages.create(**kwargs)
+    _raw = getattr(resp, "usage", None)
     _meta.value = {k: v for k, v in
-                   {"served": getattr(resp, "model", None),
+                   {"requested": mdl,
+                    "served": getattr(resp, "model", None),
                     "id": getattr(resp, "id", None),
-                    "finish": getattr(resp, "stop_reason", None)}.items() if v}
+                    "finish": getattr(resp, "stop_reason", None),
+                    "usage_raw": (getattr(_raw, "model_dump", None) and
+                                  _raw.model_dump()) or None}.items()
+                   if v is not None}
     text = "".join(b.text for b in resp.content
                    if getattr(b, "type", "") == "text")
     u = getattr(resp, "usage", None)
@@ -368,10 +383,15 @@ def _call_openai(idx: int, mdl: str, sys_prompt: str, prompt: str,
     # Read back what answered BEFORE parsing the content: a reply that is cut
     # off or unparseable is exactly the case where "which model blew the budget"
     # matters most, and `_openai_text` raises before anything is recorded.
-    meta = {"served": resp.get("model"), "id": resp.get("id"),
+    # `requested` is recorded per call rather than once per run: with endpoint
+    # rotation or a per-call model override the two can differ, and a report that
+    # prints the configured name beside the served one would then be comparing
+    # the wrong pair.
+    meta = {"requested": mdl, "served": resp.get("model"), "id": resp.get("id"),
             "fp": resp.get("system_fingerprint"),
+            "usage_raw": resp.get("usage"),
             "finish": ((resp.get("choices") or [{}])[0] or {}).get("finish_reason")}
-    _meta.value = {k: v for k, v in meta.items() if v}
+    _meta.value = {k: v for k, v in meta.items() if v is not None}
     u = resp.get("usage") or {}
     if u:
         _usage.value = {"input": int(u.get("prompt_tokens") or 0),

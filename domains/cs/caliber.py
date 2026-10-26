@@ -35,12 +35,20 @@ object alone:
 
 The method is a controlled reply: a question whose *visible* answer is a few
 tokens while the *thinking* is long. Then `completion - visible` either matches
-`reasoning` (inside) or matches zero (outside), and the two hypotheses are far
-enough apart that a rough tokenizer can still tell them apart. Two identical
-requests in a row test the cache.
+`reasoning` (consistent with inside) or matches zero (consistent with outside),
+and the two readings are far enough apart that a rough tokenizer can still
+separate them.
 
-Everything here is bounded: the cap is on calls first, so a provider that
-ignores `max_tokens` still cannot bill more than 3 calls.
+That arithmetic is a **diagnostic, not a proof**: visible characters are not
+tokens, hidden and format tokens sit in the gap, and a provider can bill
+reasoning on a line of its own whatever `completion_tokens` does. So the output
+is phrased as a lean with an explicit "unconfirmed" state, the raw `usage` object
+is printed verbatim, and this file never writes a dollar figure into anything
+that claims to be the invoice.
+
+Two identical requests in a row test the cache. Everything here is bounded: the
+cap is on calls first, so a provider that ignores `max_tokens` still cannot bill
+more than 3 calls.
 """
 
 from __future__ import annotations
@@ -80,23 +88,34 @@ QUESTION = ("心算：(37 × 91) + (128 ÷ 4) - 17。先把每一步算清楚，
 
 
 def classify(reasoning: int, completion: int, visible: float) -> str:
-    """Is `reasoning` inside `completion`, on top of it, or unobservable?
+    """What the two reported counters are *consistent with*. Not a proof.
 
-    `visible` is our own estimate of the tokens in the returned text -- rough by
-    construction, so the test is built to survive a bad tokenizer: the question
-    is chosen so the two hypotheses differ by a large multiple, not a few
-    tokens. Returns one of "inside", "outside", "ambiguous", "unreported".
+    \\[ T_{\\text{completion}} - T_{\\text{visible}} \\not\\equiv
+       T_{\\text{reasoning}} \\]
+
+    Visible text length is not a token count: hidden special tokens, formatting
+    markers and tokenizer differences all sit in the gap, and a provider may bill
+    reasoning on a line of its own regardless of what `completion_tokens` does.
+    So this returns a *lean*, never a conclusion:
+
+      "leans_inside"    the leftover is about the size of the reported thinking
+      "leans_outside"   completion is about the size of the visible text alone
+      "unconfirmed"     neither reading fits; do not pick one
+      "unreported"      no reasoning count was sent, so there is nothing to place
+
+    Downstream, only a reconciliation against the provider's usage page can turn
+    any of these into a fact; the run never asserts one.
     """
     if not reasoning:
         return "unreported"
     gap = completion - visible
     # Inside: completion carries the thinking, so what is left over is the text.
     if abs(gap - reasoning) <= max(8.0, 0.30 * reasoning):
-        return "inside"
+        return "leans_inside"
     # Outside: completion is only the text, and reasoning is billed beside it.
     if completion <= visible * 1.8 + 6:
-        return "outside"
-    return "ambiguous"
+        return "leans_outside"
+    return "unconfirmed"
 
 
 def _one(prompt: str, max_tokens: int) -> tuple[str, dict, dict]:
@@ -151,8 +170,11 @@ def main() -> int:
     try:
         for i in range(2):
             text, usage, meta = _one(QUESTION, args.max_tokens_per_call)
-            ledger.charge(dict(usage, served=[meta["served"]] if meta.get("served")
-                               else [], calls=1))
+            ledger.charge(dict(usage, calls=1,
+                               evidence=[{k: meta[k] for k in
+                                          ("requested", "served", "id",
+                                           "finish", "fp", "usage_raw")
+                                          if meta.get(k) is not None}]))
             rows.append({"i": i + 1, "text": text, "usage": usage, "meta": meta})
     except llm.BudgetExceeded as e:
         print(f"\nstopped by the spend guard: {e}")
@@ -164,28 +186,41 @@ def main() -> int:
         return 2
 
     print("\nraw replies, as the endpoint reported them")
+    print("  (`usage_raw` is the object verbatim: fields this code does not read")
+    print("   are kept, because an unknown breakdown is not an absent one)")
     for r in rows:
         vis = est_tokens(r["text"])
+        raw = r["meta"].get("usage_raw")
         print(f"\n  call {r['i']}")
-        print(f"    model in reply : {r['meta'].get('served') or '(not reported)'}")
+        print(f"    requested      : {r['meta'].get('requested') or '(not reported)'}")
+        print(f"    served         : {r['meta'].get('served') or '(not reported)'}")
+        print(f"    response id    : {r['meta'].get('id') or '(not reported)'}")
         print(f"    finish_reason  : {r['meta'].get('finish') or '(not reported)'}")
-        print(f"    usage          : {json.dumps(r['usage'], ensure_ascii=False)}")
+        print(f"    fingerprint    : {r['meta'].get('fp') or '(not reported)'}")
+        print(f"    usage_raw      : "
+              f"{json.dumps(raw, ensure_ascii=False) if raw else '(not reported)'}")
         print(f"    visible text   : {len(r['text'])} chars, ~{vis:.0f} tokens "
               f"(our estimate)  {r['text'][:60]!r}")
 
     # ---- 1. which model answered -------------------------------------------
     served = [r["meta"].get("served") for r in rows if r["meta"].get("served")]
-    print("\n1. which model answered")
+    asked_ids = [r["meta"].get("requested") for r in rows
+                 if r["meta"].get("requested")]
+    print("\n1. which model answered -- the endpoint's claim about its own id")
     if not served:
         print("   the reply carried no `model` field: unobservable from here. "
-              "Trust the dashboard, not the request.")
+              "Trust the dashboard, not the request. Nothing is filled in from "
+              "the configured name, because that would look like an observation.")
     else:
         uniq = sorted(set(served))
-        print(f"   requested {asked!r}, served {uniq}")
+        print(f"   requested {sorted(set(asked_ids)) or asked!r}, served {uniq}")
         if asked and uniq != [asked]:
             print("   ! MISMATCH. The id you configure is not the id that "
                   "answers. Prices and context limits belong to the served "
                   "model; quote those, or switch to it explicitly.")
+        print("   even an exact match proves only what the interface declares. "
+              "The deployment behind the id, its price and the final bill are "
+              "separate facts, settled by the provider's page -- not by this.")
 
     # ---- 2. where reasoning tokens live ------------------------------------
     r = rows[-1]
@@ -194,23 +229,30 @@ def main() -> int:
     completion = int(u.get("output") or 0)
     vis = est_tokens(r["text"])
     verdict = classify(reasoning, completion, vis)
-    print("\n2. where reasoning tokens live")
+    print("\n2. where reasoning tokens live -- an interface observation, not a proof")
     print(f"   reasoning={reasoning}  completion={completion}  "
           f"visible~{vis:.0f}  completion-visible={completion - vis:.0f}")
+    print("   visible text length is not a token count (hidden tokens, format")
+    print("   markers, tokenizer differences), so this narrows the doubt; it")
+    print("   does not settle it. Only the provider's page or docs can.")
     if verdict == "unreported":
-        print("   the endpoint reports no reasoning tokens, so there is nothing "
-              "to include or exclude. Cost from prompt+completion alone.")
-    elif verdict == "inside":
-        print("   INSIDE: `completion_tokens` already contains the thinking. "
-              "Do not add reasoning tokens again -- that would double-bill.")
-    elif verdict == "outside":
-        print("   OUTSIDE: `completion_tokens` is only the visible text, and "
-              "the thinking is billed beside it. A cost model that ignores "
-              "reasoning tokens undercounts output, badly for a thinking model.")
+        print("   suggests: the endpoint reports no reasoning tokens at all, so "
+              "there is nothing to include or exclude. Cost from "
+              "prompt+completion alone -- and treat 'no thinking happened' as "
+              "unconfirmed, not as free.")
+    elif verdict == "leans_inside":
+        print("   leans INSIDE: `completion_tokens` looks like it already "
+              "contains the thinking (the leftover matches the reported "
+              "reasoning). Do not add reasoning again in a cost model; if you "
+              "do, output is double-counted.")
+    elif verdict == "leans_outside":
+        print("   leans OUTSIDE: `completion_tokens` looks like the visible text "
+              "alone. A cost model that ignores reasoning tokens then "
+              "undercounts output -- badly for a thinking model.")
     else:
-        print("   AMBIGUOUS: the numbers do not fit either hypothesis cleanly "
-              "(rerun with a longer question, or read the dashboard). Until "
-              "then assume OUTSIDE -- the reading that costs more.")
+        print("   UNCONFIRMED: the numbers fit neither reading. Do not pick one. "
+              "Price the higher side (reasoning on top) until the page says "
+              "otherwise, and record this run as inconclusive.")
 
     # ---- 3. is prefix caching reported -------------------------------------
     print("\n3. prefix caching")
@@ -219,7 +261,9 @@ def main() -> int:
     print(f"   cached_tokens: call 1 = {c1}, call 2 = {c2} (same system block)")
     if c1 or c2:
         print("   the endpoint reports cache hits: the discount is observable, "
-              "and the probe's number is priced before it")
+              "and the probe's number is priced before it. Cached tokens are "
+              "recorded beside `prompt_tokens`, never subtracted from it: the "
+              "discount rate is the provider's rule, not an arithmetic fact.")
     else:
         print("   no cache hits reported. Either the prefix is too short, or "
               "this endpoint does not report caching. Treat any cache saving "
@@ -233,16 +277,19 @@ def main() -> int:
         as_inside = usd_in + tout * args.price_out / 1e6
         as_outside = usd_in + (tout + sum(int(x["usage"].get("reasoning") or 0)
                                           for x in rows)) * args.price_out / 1e6
-        print("\n4. what this run cost, two ways")
+        print("\n4. what these two calls cost, under both readings")
         print(f"   in {tin:,} tok = ${usd_in:.6f}")
         print(f"   reasoning inside  : ${as_inside:.6f}")
         print(f"   reasoning on top  : ${as_outside:.6f}")
-        print(f"   the difference between the two readings is ${as_outside - as_inside:.6f}")
-        print("   compare BOTH against the provider's usage page for these two "
-              "requests; the one that matches is the caliber to use, and "
-              "nothing else here needs to be guessed again.")
+        print(f"   the two readings differ by ${as_outside - as_inside:.6f}")
+        print("   these are our arithmetic on the endpoint's counters. Neither "
+              "is the bill; the provider's page for these two requests is, and "
+              "whichever reading matches it is the caliber to reuse. If the page "
+              "matches neither -- a rounding, a minimum charge, a discount -- say "
+              "so and treat the price as unresolved rather than adjusting it "
+              "until it fits.")
         if args.max_usd:
-            print(f"   ledger: est ${ledger.est_usd:.6f} of ${args.max_usd:.4f} "
+            print(f"   ledger: reserved ${ledger.est_usd:.6f} of ${args.max_usd:.4f} "
                   f"cap, {ledger.calls} call(s)")
     print(f"\njournal: {ledger_path} (experiment {exp}) -- these calls are part "
           f"of the spend record, not a side channel")

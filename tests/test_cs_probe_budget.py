@@ -1107,19 +1107,166 @@ def test_the_caliber_verdict_separates_inside_from_outside():
     The test is built to survive a bad tokenizer -- the question is chosen so the
     two hypotheses differ by an order of magnitude -- so the classifier only has
     to separate "the gap is the thinking" from "the gap is nothing".
+
+    Every bucket is a *lean*, because `completion - visible != reasoning`
+    exactly: visible characters are not tokens, and hidden or format tokens sit
+    in the gap. A function that returned "inside" as a verdict would be claiming
+    more than the arithmetic supports.
     """
-    check("caliber: thinking inside completion is recognised",
-          caliber.classify(200, 210, 10) == "inside",
+    check("caliber: thinking inside completion is a lean, not a verdict",
+          caliber.classify(200, 210, 10) == "leans_inside",
           caliber.classify(200, 210, 10))
-    check("caliber: thinking on top is recognised",
-          caliber.classify(200, 12, 10) == "outside",
+    check("caliber: thinking on top is a lean too",
+          caliber.classify(200, 12, 10) == "leans_outside",
           caliber.classify(200, 12, 10))
     check("caliber: no reasoning reported is not the same as zero",
           caliber.classify(0, 12, 10) == "unreported",
           caliber.classify(0, 12, 10))
-    check("caliber: a gap that fits neither reading is not guessed",
-          caliber.classify(200, 100, 10) == "ambiguous",
+    check("caliber: a gap that fits neither reading is unconfirmed, not guessed",
+          caliber.classify(200, 100, 10) == "unconfirmed",
           caliber.classify(200, 100, 10))
+
+
+def test_the_probe_records_requested_and_served_separately_per_call():
+    """Two ids, two fields, one row per call.
+
+    `requested` is an input to the measurement and `served` is an observation;
+    collapsing them into one "model" field is how a report ends up confirming the
+    name it was configured with. The raw `usage` object travels with the row
+    because a breakdown under a field name this code does not read must stay
+    visible afterwards -- "reported nothing" and "reported something this code
+    does not understand" are different facts about the same silence.
+    """
+    with serving([_ok() for _ in range(4)]) as srv, \
+         env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+             RRSI_API_KEY="x", RRSI_SEARCH_MODEL="asked-here"):
+        brain = P.LLMPolicy(T.SESSION)
+        _act(brain)
+        ev = brain.spent.get("evidence") or []
+        check("evidence: one row per call", len(ev) == 1, str(len(ev)))
+        row = ev[0] if ev else {}
+        check("evidence: the requested id is recorded from this call",
+              row.get("requested") == "asked-here", str(row.get("requested")))
+        check("evidence: a reply that omits `model` leaves served absent rather "
+              "than inheriting one",
+              "served" not in row, str(row.get("served")))
+        check("evidence: the raw usage object is kept verbatim",
+              isinstance(row.get("usage_raw"), dict)
+              and row["usage_raw"].get("prompt_tokens") == 900,
+              str(row.get("usage_raw")))
+
+
+def test_a_torn_journal_tail_is_charged_not_skipped():
+    """A half-written last line is a request whose reservation never finished.
+
+    Skipping it would be the one error direction that loosens the cap: that call
+    was very likely sent. So a torn tail becomes a reservation of unknown size --
+    the call cap tightens by one, the token cap gains nothing it cannot justify --
+    while a *mid-file* bad line is counted separately instead of charged, because
+    append-only writes cannot tear an earlier line.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_torn_"))
+    try:
+        jp = tmp / "s.jsonl"
+        j = probe.Journal(jp)
+        j.append({"ev": "reserve", "exp": "e", "calls": 1, "est_in": 10,
+                  "est_out": 10, "usd": 0.0})
+        with jp.open("a", encoding="utf-8") as f:
+            f.write('{"ev": "reserve", "exp": "e", "calls": 1, "est_in"')
+        t = j.totals("e")
+        check("torn: the readable line still sums", t["calls"] == 1, str(t["calls"]))
+        check("torn: it is reported as bad", t["bad"] == 1, str(t["bad"]))
+        check("torn: the tail is counted as a torn reservation", t["torn"] == 1,
+              str(t["torn"]))
+        led = probe.Ledger(10, 10 ** 9, journal=j, exp="e")
+        check("torn: the ledger charges it against the call cap",
+              led.reserved_calls == 2, str(led.reserved_calls))
+        check("torn: and it shows up as an unsettled request",
+              led.unsettled >= 1, str(led.unsettled))
+
+        jp2 = tmp / "m.jsonl"
+        jp2.write_text('{"ev": "reserve", "exp": "e", "calls": 1}\nnot json\n'
+                       '{"ev": "settle", "exp": "e", "n": 1}\n',
+                       encoding="utf-8")
+        t2 = probe.Journal(jp2).totals("e")
+        check("torn: mid-file damage is not mistaken for a torn tail",
+              t2["bad"] == 1 and t2["torn"] == 0,
+              f"bad={t2['bad']} torn={t2['torn']}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_two_processes_do_not_each_get_the_whole_budget():
+    """The guard re-reads the shared journal, so another writer's reservation counts.
+
+    A cap each process evaluates against its own memory is a cap per process --
+    the same failure as a cap per restart, reached by another route. This asserts
+    the weaker, true property: a reservation written by *someone else* is seen at
+    the next request, so the window of disagreement is one request rather than one
+    run. It is not atomic, and the report says so instead of implying otherwise.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_conc_"))
+    try:
+        jp = tmp / "s.jsonl"
+        a = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e")
+        b = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e")
+        info = {"system": "", "prompt": "", "max_tokens": 512}
+        a.guard(info)
+        check("concurrency: the first process reserved one call",
+              a.calls == 1, str(a.calls))
+        b.calls = 0                       # as if it had read the file earlier
+        b.refresh()
+        check("concurrency: a re-read sees the other process's reservation",
+              b.calls == 1, str(b.calls))
+        b.guard(info)
+        a.refresh()
+        check("concurrency: the two reservations sum on both sides",
+              a.calls == 2 and b.calls == 2, f"{a.calls}/{b.calls}")
+        n = jp.read_text(encoding="utf-8").count('"ev": "reserve"')
+        check("concurrency: the journal holds both, so neither is invisible",
+              n == 2, str(n))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_provider_billed_is_unknown_until_supplied():
+    """Three money claims, printed apart, and the third may be `unknown`.
+
+    `reserved_usd` is the guard's worst case, `settled_estimated` is our
+    arithmetic on the provider's counters, and `provider_billed_usd` is the only
+    one that is an invoice -- which this code cannot see. Substituting the second
+    for the third is exactly the error the three names exist to prevent.
+    """
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("billed: skipped (run `python3 domains/cs/run_demo.py` first)", True)
+        return
+    reply = _ok(json.dumps({"final": "已签收。"}))
+    tmp = Path(tempfile.mkdtemp(prefix="probe_billed_"))
+    tag = f"billed-{os.getpid()}-{int(time.time()) % 100000}"
+    base = ["--limit", "1", "--confirm", "--max-calls", "10",
+            "--max-tokens", "60000", "--price-in", "0.28", "--price-out", "0.42",
+            "--spend-ledger", str(tmp / "s.jsonl")]
+    try:
+        with serving([reply] * 8) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+                _, out = _run_probe(base)
+                check("billed: reserved and settled are both printed",
+                      "reserved_usd" in out and "settled_estimated" in out,
+                      out[-420:])
+                check("billed: the invoice is marked unknown, not estimated",
+                      "provider_billed_usd unknown" in out, out[-420:])
+                check("billed: and the report says nothing there is the invoice",
+                      "NOT RECONCILED" in out, out[-420:])
+
+                os.environ["RRSI_SEARCH_MODEL"] = tag + "-b"
+                _, out2 = _run_probe(base + ["--billed-usd", "0.0009"])
+                check("billed: supplying the page's number fills the third line",
+                      "as read off the provider's page" in out2, out2[-420:])
+                check("billed: the difference against our arithmetic is printed",
+                      "difference:" in out2, out2[-420:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_the_caliber_probe_spends_two_calls_and_names_the_verdict():
@@ -1146,8 +1293,8 @@ def test_the_caliber_probe_spends_two_calls_and_names_the_verdict():
               str(len(srv.seen)))
         check("caliber: it reports the served model", "fake-served" in out,
               out[:400])
-        check("caliber: it names the reasoning verdict", "INSIDE" in out,
-              out[-400:])
+        check("caliber: it names the reasoning verdict as a lean, not a proof",
+              "leans INSIDE" in out and "not a proof" in out, out[-460:])
         check("caliber: it prices both readings so neither is assumed",
               "reasoning on top" in out, out[-400:])
         check("caliber: the calls land in the shared spend journal",
@@ -1201,6 +1348,10 @@ def main() -> int:
                test_prices_without_a_cap_only_price_the_run,
                test_the_report_names_the_model_that_actually_answered,
                test_the_caliber_verdict_separates_inside_from_outside,
+               test_the_probe_records_requested_and_served_separately_per_call,
+               test_a_torn_journal_tail_is_charged_not_skipped,
+               test_two_processes_do_not_each_get_the_whole_budget,
+               test_provider_billed_is_unknown_until_supplied,
                test_the_caliber_probe_spends_two_calls_and_names_the_verdict,
                test_the_caliber_probe_refuses_without_confirm,
                test_no_network_was_needed):
