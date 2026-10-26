@@ -90,7 +90,10 @@ def main():
     p = sub.add_parser("heldout")
     p.add_argument("--label", required=True)
     p.add_argument("--ref", default=None, help="commit/branch to evaluate (default incumbent)")
-    p.add_argument("--set", default="heldout", choices=["heldout", "evolve"])
+    p.add_argument("--set", default="heldout",
+                   choices=["heldout", "evolve", "val", "ood"],
+                   help="heldout = the test split; val = the selection split; "
+                        "ood = the out-of-distribution families")
     sub.add_parser("smoke")
     sub.add_parser("status")
     args = ap.parse_args()
@@ -116,7 +119,8 @@ def main():
               extra_args=[a for k in OVERRIDES if getattr(args, k) is not None
                           for a in ("--" + k.replace("_", "-"), str(getattr(args, k)))])
     elif args.cmd == "heldout":
-        ids = domain.heldout_ids() if args.set == "heldout" else domain.evolve_ids()
+        ids = {"heldout": domain.heldout_ids, "evolve": domain.evolve_ids,
+               "val": domain.val_ids, "ood": domain.ood_ids}[args.set]()
         if not ids:
             sys.exit(f"domain {domain.name} has no {args.set} split")
         run.heldout(args.label, ids, ref=args.ref)

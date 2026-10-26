@@ -215,9 +215,10 @@ never reads a trajectory format or a benchmark directory itself.
 python3 -m pytest tests            # or: python3 tests/test_core.py
 python3 tests/test_llm_backend.py     # the backend layer against a fake endpoint
 python3 tests/test_cs_llm_policy.py   # the customer-service agent under a real model
+python3 tests/test_cs_scenarios.py    # the generated ticket suite's invariants
 ```
 
-The last one exercises the paid path end to end — model decision, tool call,
+The third exercises the paid path end to end — model decision, tool call,
 business-state update, reply, token accounting — against a fake
 `/chat/completions`, so the plumbing can be trusted before it is billed. See
 [`domains/cs/AUDIT.md`](domains/cs/AUDIT.md) for what it found.
@@ -234,6 +235,7 @@ scripted by each instance's `fake_llm.py`.
 ```bash
 python3 domains/mock/run_demo.py            # ~10s, ends in PASS
 python3 domains/cs/run_demo.py              # ~20s, ends in PASS
+python3 domains/cs/generalize.py            # H_0 vs the evolved harness, four splits
 python3 rrsi.py --domain cs status          # inspect the frontier it produced
 ```
 
@@ -241,6 +243,11 @@ python3 rrsi.py --domain cs status          # inspect the frontier it produced
 failure can only be about the loop. `domains/cs` is the realistic one: a frozen
 policy driving an evolvable control loop over a stateful backend, scored on
 success rate, wrong-tool rate, turns and cost simultaneously.
+
+`generalize.py` is the answer to "did it learn, or did it memorise": it evaluates
+the base commit and the evolved incumbent on the generated suite's `dev`, `val`,
+`test` and `ood` splits, which the search never shared. It costs nothing and is
+resume-safe.
 
 Neither validates the paper's results. See
 [`domains/mock/README.md`](domains/mock/README.md) and

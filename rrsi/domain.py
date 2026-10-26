@@ -60,6 +60,8 @@ class Domain:
     # ---- task sets ---------------------------------------------------------
     def evolve_ids(self) -> list[str]: raise NotImplementedError
     def heldout_ids(self) -> list[str]: return []
+    def val_ids(self) -> list[str]: return []
+    def ood_ids(self) -> list[str]: return []
     def smoke_ids(self, incumbent_per_task: dict | None = None) -> list[str]:
         raise NotImplementedError
 

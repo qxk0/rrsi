@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -39,6 +40,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(HERE))
+
+# This demo is the regression run for the ten hand-written tickets: its expected
+# trajectory was measured against them. The generated suite is the default for
+# everything else, so pin the set here rather than changing what `rrsi.py` sees.
+os.environ["RRSI_CS_TASKSET"] = "legacy"
 
 import fake_llm                                       # noqa: E402
 from rrsi.config import RRSIConfig                    # noqa: E402

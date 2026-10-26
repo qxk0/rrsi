@@ -29,6 +29,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from world import ScriptedUser  # noqa: F401  (re-exported: it lives with the world)
+
 SESSION = {"customer_id": "C1", "member_id": "M2001"}
 
 
@@ -168,13 +170,3 @@ TASK_IDS = [t.id for t in TASK_LIST]
 BASE_PASSING = ("cs-order-status", "cs-refund-happy", "cs-member-benefits",
                 "cs-kb-policy")
 
-
-class ScriptedUser:
-    """Deterministic simulated customer: one opening message, then a fixed queue
-    of answers to whatever the agent asks."""
-
-    def __init__(self, clarifications=()):
-        self.pending = list(clarifications)
-
-    def answer_clarification(self, prompt: str):
-        return self.pending.pop(0) if self.pending else None

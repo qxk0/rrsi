@@ -82,14 +82,29 @@ KEYWORDS = {
 
 
 class World:
-    """One business state per episode. Deterministic: no wall clock, no random."""
+    """One business state per episode. Deterministic: no wall clock, no random.
 
-    def __init__(self, flaky: dict | None = None):
-        self.orders = {k: dict(v) for k, v in ORDERS.items()}
-        self.members = {k: dict(v) for k, v in MEMBERS.items()}
-        self.refunds = {"R5001": {"id": "R5001", "order_id": "O1004",
-                                  "amount": 299.0, "status": "approved"}}
-        self.vouchers = {}
+    `state` replaces the default fixture, so a generated ticket can bring its
+    own orders/members/refunds. Omitting it keeps the hand-written fixture that
+    `tasks.py` and the demo rely on, which is why the ten original tickets
+    still evaluate to exactly the same numbers.
+    """
+
+    def __init__(self, flaky: dict | None = None, state: dict | None = None):
+        state = state or {}
+
+        def pick(key, default):
+            src = state.get(key)
+            if src is None:
+                src = default
+            return {k: dict(v) for k, v in src.items()}
+
+        self.orders = pick("orders", ORDERS)
+        self.members = pick("members", MEMBERS)
+        self.refunds = pick("refunds", {"R5001": {"id": "R5001", "order_id": "O1004",
+                                                  "amount": 299.0,
+                                                  "status": "approved"}})
+        self.vouchers = dict(state.get("vouchers") or {})
         self.flaky = dict(flaky or {})          # tool -> calls left that fail
         self.calls = 0
         self._args = None                        # args of the call in flight
@@ -248,7 +263,8 @@ class World:
         if not m:
             return self._fail("get_member", "NOT_FOUND", f"会员 {mid} 不存在")
         return self._ok("get_member", {"member_id": mid, "tier": m["tier"],
-                                       "tier_cn": {"gold": "金卡", "silver": "银卡"}
+                                       "tier_cn": m.get("tier_cn") or
+                                       {"gold": "金卡", "silver": "银卡"}
                                        .get(m["tier"], m["tier"]),
                                        "points": m["points"],
                                        "benefits": list(m["benefits"])})
@@ -298,3 +314,19 @@ def snapshot(world: World) -> dict:
             "orders": {k: dict(v) for k, v in world.orders.items()},
             "vouchers": dict(world.vouchers),
             "points": {k: v["points"] for k, v in world.members.items()}}
+
+
+class ScriptedUser:
+    """Deterministic simulated customer: one opening message, then a fixed queue
+    of answers to whatever the agent asks.
+
+    Part of the environment, not of the task set: the same simulator is used by
+    the hand-written tickets and by the generated suite, and it is deliberately
+    unable to volunteer information the agent did not ask for.
+    """
+
+    def __init__(self, clarifications=()):
+        self.pending = list(clarifications)
+
+    def answer_clarification(self, prompt: str):
+        return self.pending.pop(0) if self.pending else None

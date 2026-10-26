@@ -113,10 +113,12 @@ grounded call only where text is the only evidence** (status, tier, policy).
 `_c_order_status` accepts either `get_order` or `list_orders`; `_c_duplicate`
 requires the real id `R5001`, which a reply written from memory cannot know.
 
-Verified adversarially by `test_a_reply_without_a_call_cannot_pass`: a policy
-that calls nothing and returns one string containing every phrase the ten
-graders look for scores **0/10**. Before this change it would have scored 1/10
-(and 4/10 against the pre-hardening text-only checks).
+Verified adversarially by `test_a_reply_without_a_call_cannot_pass` (ten
+hand-written tickets) and by `test_success_does_not_depend_on_prose` (all thirty
+generated dev tickets): a policy that calls nothing and returns one string
+containing every phrase the graders look for scores **0**. Before this change it
+would have scored 1/10 on the old set, and 4/10 against the pre-hardening
+text-only checks.
 
 The scripted trajectory is unchanged by the hardening — still 4/10, 16 calls,
 `wrong_tool_rate` 0.25, because the passing tickets were already state-verified.
@@ -174,10 +176,12 @@ implemented because it needs a provider-specific field; `rrsi.llm` already has
 
 * Whether a real model makes these mistakes, and whether fixing them moves the
   score. That needs the API.
-* Whether ten tickets can support any claim. It cannot: one ticket is ten
-  points. The variance story needs the task set expanded first — and expanded by
-  *generating* from the fixture dimensions (status × age × tier × flakiness)
-  rather than by hand-writing fifty more, or the new tickets will be shaped by
-  the same mind that writes the candidates.
+* Whether the gain generalises. This is now measured rather than assumed
+  (`scenarios.py`, `generalize.py`): the harnesses on `evolve/cs` go 0.40 → 1.00
+  on dev, val and test alike, and 0.67 → 0.67 on the OOD families. Two limits
+  survive that result, and neither is fixed by a bigger sample: the ticket
+  families were written by the same person who wrote the candidates, so `dev` and
+  `test` are not independent of the hypothesis; and a scripted brain is
+  deterministic, so `k` buys no variance information.
 * Whether the evolved `H_4` helps a real model. That is the one number worth
   paying for, and it is a 2×2 matrix, not a ten-round run.

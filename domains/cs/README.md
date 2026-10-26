@@ -78,6 +78,84 @@ rather than the number `7天`, because the backend's own error message quotes
 apology quotes the blocking error, which names `R5001`. Both are cases of a
 grader being fooled by an error message that echoes the answer.
 
+## Scaling up: the generated suite
+
+Ten tickets can demonstrate a mechanism. They cannot support a claim: one ticket
+is ten points, and a harness that was evolved on them has seen every case. So
+`scenarios.py` builds tickets the other way round — **the business state first,
+the task second**:
+
+```bash
+python3 domains/cs/scenarios.py            # composition + self-checks
+python3 domains/cs/generalize.py           # H_0 vs evolved, four splits, free
+```
+
+A *family* is one mechanism (a refund rule, a routine lookup, a decomposition
+case). An *instance* is one concrete world: different order id, item, amount,
+age, tier, points, phrasing. Families are built from constructors that cannot
+produce contradictory state — a cancelled order never has a delivery date, an
+expired ticket is always past the window its own reason implies — and those
+constraints are tested, not assumed (`tests/test_cs_scenarios.py`).
+
+| split | tickets | who may touch it |
+|---|---|---|
+| `dev` | 30 | the search: it reads these traces and proposes against them |
+| `val` | 20 | candidate screening — `rrsi.py heldout --set val` |
+| `test` | 20 | once, after the fact — `--set heldout` |
+| `ood` | 9 | three mechanisms the search never saw — `--set ood` |
+
+`test` and `ood` are reported separately on purpose: one number that mixes them
+cannot tell "generalised" from "got lucky on cases nobody tuned against". The
+split is by construction, not by shuffling, and `verify()` refuses to load a
+suite where a ticket id or a case signature appears twice.
+
+Grading is declarative, and the reply text is almost irrelevant to it:
+
+```python
+postconditions   # (name, fn(world) -> bool)      all must hold
+forbidden        # (name, fn(world, audit) -> bool) all must stay False
+required         # groups of (tool, args); one per group must have succeeded
+allowed_tools    # whitelist: catches "fix the refund by cancelling the order"
+expect_say       # literals derived from the state, never hand-written prose
+```
+
+`expect_say` exists only where the goal *is* communication (report a status,
+name an existing refund id), and every literal in it is traceable to the prompt,
+the state or the KB corpus — a check enforces exactly that, so nobody can smuggle
+a magic word in.
+
+### What the matrix says
+
+The harness currently on `evolve/cs` was evolved on the **ten hand-written**
+tickets, before the generator existed. Evaluating it on 79 tickets it has never
+seen, with the scripted brain:
+
+```
+arm            dev(30)       val(20)      test(20)        ood(9)
+H_0               0.40          0.40          0.40          0.67
+H_evo             1.00          1.00          1.00          0.67
+delta            +0.60         +0.60         +0.60         +0.00
+```
+
+The four accepted edits were induced from ten cases and reproduce on forty
+unseen instances across ten families — including a different order id, amount,
+age, tier and phrasing in every one. That is the difference between "learned a
+mechanism" and "memorised a fixture", and it is now measurable rather than
+asserted.
+
+The OOD column is the honest half: `refund_two_orders` is 0/3. The harness splits
+on `然后`/`并且`/`同时` (what the ten tickets happened to contain) and not on
+`和`, so a two-order refund is still done as one. A narrow fix stays narrow.
+
+Three caveats keep this from being a result:
+
+* the brain is scripted, so the numbers say nothing about a real model — that is
+  what `RRSI_CS_POLICY=llm` is for;
+* the families and the candidates were designed by the same person, so the dev
+  and test columns are *not* independent of the hypothesis;
+* `k=2` on a deterministic brain is duplication, not variance. `k` only buys
+  information once a model is behind the protocol.
+
 ## The evolvable object
 
 `harness/` — three files (`agent.py`, `prompts.py`, `__init__.py`). Everything
@@ -265,11 +343,16 @@ acts on a stateful backend through eight tools, refusals carry structured hints,
 four distinct mechanisms each flip their own tickets, the four metrics are
 computed from the actual call audit, two non-compensatory guards constrain the
 search, and the leakage screen stops a memorising candidate before evaluation.
+With the generated suite it also shows the four mechanisms reproducing on forty
+unseen instances of ten families, and it locates the boundary of that fix at
+`refund_two_orders`.
 
 It does not prove RRSI on this domain with a real model. The policy is scripted,
 so prompt-level evolution is inert by construction; the eight candidates are
-authored, not proposed; and `k=2` over ten tickets is a demonstration of
-variance, not a powered estimate. To make a stronger claim, set
-`RRSI_CS_POLICY=llm` (so prompts become live), remove the `fake_llm` install, and
-widen `T` and `k` — the harness, the world, the verifier and the guards already
-carry over unchanged.
+authored, not proposed; the ticket families and those candidates come from the
+same head, so `dev` and `test` are not independent of the hypothesis; and on a
+deterministic brain `k` only duplicates work. The one number worth paying for is
+H_0 versus H_evo under a real model — see [`AUDIT.md`](AUDIT.md), F9: set
+`RRSI_CS_POLICY=llm` (so prompts become live), drop the `fake_llm` install, and
+run the same four splits — the harness, the world, the verifier, the guards and
+the split discipline all carry over unchanged.
