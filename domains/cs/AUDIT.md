@@ -196,7 +196,7 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 51 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 80 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the
@@ -226,6 +226,56 @@ joined (`no order lookup: the reply was written without the backend`;
 trajectory moves; only the text written into new trials is different. The probe
 now counts criteria rather than first-clauses, which turns the histogram into a
 to-do list.
+
+### F14 — the cap was per process, not per experiment
+
+`--max-calls 40` created a fresh counter in `main()`. Stop the probe and start it
+again, and the same 40 were authorised again — so a "hard limit" meant "hard
+limit per crash", and a run that kept hitting a 429 could spend without bound by
+being restarted. This is the one boundary of the three that was actually broken.
+
+Fixed with `runs/cs/probe_spend.jsonl`: an append-only journal where each request
+is **reserved before it is sent** and settled with the provider's usage
+afterwards. Counters start from the journal, so a resume has less budget left
+rather than a new allowance; `--reset-spend` is the only way to get a fresh one
+and it prints what it is ignoring. A torn last line is skipped rather than fatal
+(it can only lose one call's record, and every other line still sums).
+
+The three questions, answered against the code rather than the intent:
+
+| question | answer | evidence |
+|---|---|---|
+| input+output, or one side? | both: `est_in + est_out`, where `est_out` is `max_tokens` per call | `the token cap counts input and output together` — a prompt that fits in `pin+100` is still refused, because the 512-token output ceiling does not |
+| one budget or one per arm/ticket? | one `Ledger` for the whole experiment; both arms draw from it | `test_a_restarted_run_cannot_buy_a_second_budget` and the abort scenario: `--max-calls 3` stops the run after three calls, not three per arm |
+| counted after a restart? | yes, from the journal | `the journal restores spend across processes`, plus the end-to-end run where an identical second invocation exits 3 with zero requests |
+
+Two limits of that guarantee, stated rather than implied:
+
+* the journal is keyed by **experiment** (tickets × model × temperature × k). A
+  different experiment gets its own allowance, which is the only sane reading of
+  "authorise this probe", but it means two *different* runs can each spend their
+  own cap. The report prints the journal-wide total beside it so the number is
+  never hidden;
+* reservation is pessimistic: a call that was cut off mid-flight is charged its
+  full `max_tokens` on the next run even though it may have produced nothing.
+
+### The estimate is not the invoice
+
+`est_tokens` is a heuristic (CJK as 1 token/char, ASCII at 3.5 chars/token) and
+`est_out` is a ceiling, not a forecast. The probe now reports the ratio the
+provider itself implies — `input: est 2,501 -> charged 5,400` — and warns when
+the estimate *undercounts*, because that is the direction in which the token cap
+silently loosens. Two consequences worth knowing before a paid run:
+
+* the pre-flight floor check is only as good as that heuristic, so a badly wrong
+  estimate shows up in the run, not before it;
+* the call cap is unaffected by any of this, which is why it is the one to trust.
+
+`usage` is also where cache hits and reasoning tokens live. Both are carried
+through when a provider reports them (`cached`, `reasoning`) and absent when it
+does not — absent is not zero, and defaulting it to zero would claim a cache was
+checked and missed. None of it is an invoice: the probe says so in the report,
+and the only reconciliation that counts is the provider's own usage page.
 
 ## What this audit does not tell you
 

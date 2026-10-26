@@ -376,6 +376,144 @@ def test_a_spend_stop_does_not_become_a_zero_trial():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ------------------------------------------------------- the budget boundary --
+def test_the_token_cap_counts_input_and_output_together():
+    """`--max-tokens` must bound input+output, not one side.
+
+    A cap of "input only" would pass this test's second half: the prompt fits,
+    so the call goes out, and the 512 output tokens it is allowed to produce are
+    spent outside the limit. The estimator has to charge the output *ceiling*
+    before it knows the output.
+    """
+    with serving([_ok(json.dumps({"final": "好"})) for _ in range(4)]) as srv, \
+         env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+             RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+        info = {}
+        llm.set_guard(lambda i: info.update(i))
+        try:
+            _act()
+        finally:
+            llm.set_guard(None)
+        pin = probe.est_tokens(info["system"]) + probe.est_tokens(info["prompt"])
+        check("input+output: the prompt alone fits in pin+100",
+              pin + 100 > pin)
+
+        before = len(srv.seen)
+        led = probe.Ledger(max_calls=100, max_tokens=int(pin) + 100)
+        llm.set_guard(led.guard)
+        try:
+            _act()
+            raised = None
+        except Exception as e:                                # noqa: BLE001
+            raised = e
+        finally:
+            llm.set_guard(None)
+        check("input+output: the output ceiling is charged, so this is refused",
+              isinstance(raised, llm.BudgetExceeded), type(raised).__name__)
+        check("input+output: and nothing was sent",
+              len(srv.seen) == before, f"{len(srv.seen) - before} request(s)")
+        check("input+output: the refusal shows both halves",
+              "in " in str(raised) and "out " in str(raised), str(raised)[:90])
+
+
+def test_the_journal_restores_spend_across_processes():
+    """The unit the cap lives on.
+
+    A counter in memory bounds one attempt. Stop and restart and the same
+    `--max-calls` authorises the same amount again -- so "hard limit" would mean
+    "hard limit per crash". The journal is what makes it an experiment limit.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_journal_"))
+    path = tmp / "spend.jsonl"
+    try:
+        with serving([_ok(json.dumps({"final": "好"})) for _ in range(8)]) as srv, \
+             env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                 RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+            led = probe.Ledger(2, 10 ** 9, journal=probe.Journal(path),
+                               exp="expA")
+            llm.set_guard(led.guard)
+            try:
+                _act(), _act()
+            finally:
+                llm.set_guard(None)
+            check("journal: the first process sent two calls", len(srv.seen) == 2,
+                  str(len(srv.seen)))
+
+            # Restart: new object, same journal, same experiment.
+            led2 = probe.Ledger(2, 10 ** 9, journal=probe.Journal(path),
+                                exp="expA")
+            check("journal: the second process starts from the spent budget",
+                  led2.calls == 2 and led2.restored["calls"] == 2, str(led2.calls))
+            llm.set_guard(led2.guard)
+            try:
+                _act()
+                raised = None
+            except Exception as e:                            # noqa: BLE001
+                raised = e
+            finally:
+                llm.set_guard(None)
+            check("journal: the allowance is gone, so it refuses before sending",
+                  isinstance(raised, llm.BudgetExceeded) and len(srv.seen) == 2,
+                  f"{type(raised).__name__}, {len(srv.seen)} request(s)")
+
+            # A different experiment is a different authorisation.
+            led3 = probe.Ledger(2, 10 ** 9, journal=probe.Journal(path),
+                                exp="expB")
+            check("journal: another experiment starts at zero", led3.calls == 0)
+
+            # An explicit reset is the only way to buy a fresh allowance.
+            led4 = probe.Ledger(2, 10 ** 9, journal=probe.Journal(path),
+                                exp="expA", reset=True)
+            check("journal: --reset-spend starts at zero", led4.restored["calls"] == 0)
+
+        # A torn line (power loss mid-write) must not take the report down.
+        with path.open("a", encoding="utf-8") as f:
+            f.write('{"ev": "reserve", "exp": "expA", "cal\n')
+        tot = probe.Journal(path).totals("expA")
+        check("journal: a torn line is skipped, the rest still sums",
+              tot["calls"] == 2 and tot["bad"] == 1, str(tot))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_an_arm_that_never_ran_is_not_a_zero():
+    """Exit 2 has to leave three distinguishable things behind: measured, not
+    measured, and interrupted. Only the first is a result, and an arm that never
+    started must print `n/a`, not `0.00`."""
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("abort: skipped (run `python3 domains/cs/run_demo.py` first)", True)
+        return
+    # Always a tool call, so the episode keeps spending until the cap stops it.
+    loop = _ok(json.dumps({"tool": "get_order", "args": {"order_id": "O1001"}}))
+    tmp = Path(tempfile.mkdtemp(prefix="probe_abort_"))
+    tag = f"abort-{os.getpid()}-{int(time.time()) % 100000}"
+    try:
+        with serving([loop] * 12) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+                code, out = _run_probe(["--limit", "1", "--confirm",
+                                        "--max-calls", "2",
+                                        "--max-tokens", "60000",
+                                        "--spend-ledger", str(tmp / "s.jsonl")])
+            check("abort: exits 2", code == 2, f"exit={code}")
+            check("abort: exactly the cap was sent, and no more", len(srv.seen) == 2,
+                  str(len(srv.seen)))
+            # A budget per arm would have allowed two calls per arm, i.e. four.
+            check("shared budget: one cap for both arms, not one cap each",
+                  len(srv.seen) == 2, f"{len(srv.seen)} request(s) for 2 arms")
+            check("abort: the arm with no measurement prints n/a, not 0.00",
+                  "n/a" in out, out[-400:])
+            check("abort: the unfinished ticket is listed as not measured",
+                  "not measured" in out, out[-400:])
+            check("abort: it says which arm was cut off mid-episode",
+                  "interrupted mid-episode" in out, out[-400:])
+            check("abort: it explains how to resume", "resume:" in out)
+            check("abort: it claims no trial was filled in",
+                  "no trial was filled in" in out)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 # --------------------------------------------------------------- the entry --
 def _run_probe(argv: list[str]) -> tuple[int, str]:
     buf = io.StringIO()
@@ -440,45 +578,142 @@ def test_the_paid_path_runs_end_to_end_against_a_local_endpoint():
               True)
         return
     reply = _ok(json.dumps({"final": "订单 O1001 当前状态：已签收。"}))
+    tmp = Path(tempfile.mkdtemp(prefix="probe_paid_"))
     argv = ["--limit", "1", "--confirm", "--max-calls", "10",
-            "--max-tokens", "60000"]
+            "--max-tokens", "60000", "--spend-ledger", str(tmp / "s.jsonl")]
     # A fresh model name per invocation: trial files are keyed by the model, so a
     # fixed name would make the *second* run of this test reuse the first run's
     # trials and assert 0 requests. That is the resume behaviour working, but it
     # makes the test pass or fail depending on history.
     tag = f"localtest-{os.getpid()}-{int(time.time()) % 100000}"
-    with serving([reply] * 8) as srv:
-        with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
-                 RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
-            code, out = _run_probe(argv)
-            check("paid path: exits 0", code == 0, f"exit={code}\n{out[-200:]}")
-            check("paid path: one ticket per arm, so two requests",
-                  len(srv.seen) == 2, str(len(srv.seen)))
-            check("paid path: no guard is left installed", llm._guard is None)
-            check("paid path: the report bills the endpoint's usage, not the "
-                  "harness's own declaration", "in 1,800 out 40" in out,
-                  out[-200:])
-            check("paid path: the cap is printed next to the spend",
-                  "cap 10 calls" in out, out[-200:])
+    try:
+        with serving([reply] * 8) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+                code, out = _run_probe(argv)
+                check("paid path: exits 0", code == 0, f"exit={code}\n{out[-200:]}")
+                check("paid path: one ticket per arm, so two requests",
+                      len(srv.seen) == 2, str(len(srv.seen)))
+                check("paid path: no guard is left installed", llm._guard is None)
+                check("paid path: the report bills the endpoint's usage, not the "
+                      "harness's own declaration", "in 1,800 out 40" in out,
+                      out[-200:])
+                check("paid path: the cap is printed next to the spend",
+                      "cap 10 calls" in out, out[-200:])
 
-            # Same tickets, same model: nothing may be sent again, and the report
-            # has to say so rather than claim a fresh measurement.
-            code2, out2 = _run_probe(argv)
-            check("resume: a repeated run sends nothing",
-                  len(srv.seen) == 2, str(len(srv.seen)))
-            check("resume: it says the trials were reused",
-                  "2 trial(s) reused" in out2, out2[-200:])
+                # Same tickets, same model: nothing may be sent again, and the
+                # report has to say so rather than claim a fresh measurement.
+                code2, out2 = _run_probe(argv)
+                check("resume: a repeated run sends nothing",
+                      len(srv.seen) == 2, str(len(srv.seen)))
+                check("resume: it says the trials were reused",
+                      "2 trial(s) reused" in out2, out2[-200:])
 
-            # A different model must NOT reuse them: the trial files are keyed by
-            # the measurement, and a model is part of the measurement. Without
-            # this, a second provider would silently report the first one's
-            # numbers under its own name.
-            os.environ["RRSI_SEARCH_MODEL"] = tag + "-b"
-            code3, out3 = _run_probe(argv)
-            check("isolation: a different model measures again",
-                  len(srv.seen) == 4, str(len(srv.seen)))
-            check("isolation: and does not call it reused",
-                  "reused" not in out3, out3[-200:])
+                # A different model must NOT reuse them: the trial files are keyed
+                # by the measurement, and a model is part of the measurement.
+                # Without this, a second provider would silently report the first
+                # one's numbers under its own name.
+                os.environ["RRSI_SEARCH_MODEL"] = tag + "-b"
+                code3, out3 = _run_probe(argv)
+                check("isolation: a different model measures again",
+                      len(srv.seen) == 4, str(len(srv.seen)))
+                check("isolation: and does not call it reused",
+                      "reused" not in out3, out3[-200:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_a_restarted_run_cannot_buy_a_second_budget():
+    """The end-to-end version of the journal test, through the real entry point.
+
+    Run 1 burns the cap and aborts. Run 2, identical command: it must refuse to
+    start (exit 3, zero requests) rather than authorise the same amount again.
+    Run 3 with a larger cap resumes with only the difference left.
+    """
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("restart: skipped (run `python3 domains/cs/run_demo.py` first)", True)
+        return
+    loop = _ok(json.dumps({"tool": "get_order", "args": {"order_id": "O1001"}}))
+    tmp = Path(tempfile.mkdtemp(prefix="probe_restart_"))
+    ledger = str(tmp / "s.jsonl")
+    tag = f"restart-{os.getpid()}-{int(time.time()) % 100000}"
+    try:
+        with serving([loop] * 16) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+                code1, out1 = _run_probe(["--limit", "1", "--confirm",
+                                          "--max-calls", "2",
+                                          "--max-tokens", "60000",
+                                          "--spend-ledger", ledger])
+                n1 = len(srv.seen)
+                check("restart: the first process spends the whole cap",
+                      n1 == 2 and code1 == 2, f"{n1} request(s), exit={code1}")
+
+                code2, out2 = _run_probe(["--limit", "1", "--confirm",
+                                          "--max-calls", "2",
+                                          "--max-tokens", "60000",
+                                          "--spend-ledger", ledger])
+                check("restart: the same command in a new process sends nothing",
+                      len(srv.seen) == n1, f"{len(srv.seen) - n1} new request(s)")
+                check("restart: and refuses to start instead of re-authorising",
+                      code2 == 3, f"exit={code2}")
+                check("restart: it says the experiment already used its budget",
+                      "already used its budget" in out2, out2[-300:])
+
+                code3, out3 = _run_probe(["--limit", "1", "--confirm",
+                                          "--max-calls", "3",
+                                          "--max-tokens", "60000",
+                                          "--spend-ledger", ledger])
+                check("restart: raising the cap by one buys exactly one call",
+                      len(srv.seen) == n1 + 1, f"{len(srv.seen) - n1} new")
+                check("restart: and it says how much is left",
+                      "1 calls remain" in out3 or "only 1 call" in out3,
+                      out3[:400])
+
+                # --reset-spend is the documented way to buy more; it must be loud.
+                code4, out4 = _run_probe(["--limit", "1", "--confirm",
+                                          "--max-calls", "3",
+                                          "--max-tokens", "60000",
+                                          "--spend-ledger", ledger,
+                                          "--reset-spend"])
+                check("restart: --reset-spend authorises new spending and says so",
+                      "--reset-spend: ignoring" in out4, out4[:400])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_usage_caliber_fields_reach_the_report():
+    """Cache hits and reasoning tokens are billed differently from prompt and
+    completion. If the client drops them, the operator cannot reconcile the
+    estimate with the invoice."""
+    body = {"choices": [{"message": {"role": "assistant",
+                                     "content": json.dumps({"final": "好"})},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 50,
+                      "prompt_tokens_details": {"cached_tokens": 800},
+                      "completion_tokens_details": {"reasoning_tokens": 30}}}
+    with serving([(200, body)]) as srv, \
+         env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+             RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+        brain = P.LLMPolicy(T.SESSION)
+        _act(brain)
+        u = llm.last_usage()
+        check("caliber: the cached count is kept", u.get("cached") == 800, str(u))
+        check("caliber: the reasoning count is kept",
+              u.get("reasoning") == 30, str(u))
+        check("caliber: the policy accumulates them",
+              brain.spent.get("cached") == 800
+              and brain.spent.get("reasoning") == 30, str(brain.spent))
+
+    # Absent means "the provider did not say", which is not zero: a report that
+    # defaulted it to 0 would claim a cache was checked and missed.
+    with serving([_ok(json.dumps({"final": "好"}))]) as srv, \
+         env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+             RRSI_API_KEY="x", RRSI_SEARCH_MODEL="fake"):
+        _act(P.LLMPolicy(T.SESSION))
+        u = llm.last_usage() or {}
+        check("caliber: absent details stay absent, not zero",
+              "cached" not in u and "reasoning" not in u, str(u))
 
 
 def test_no_network_was_needed():
@@ -497,9 +732,14 @@ def main() -> int:
                test_a_429_costs_exactly_one_call,
                test_the_env_knobs_reach_the_policy,
                test_a_spend_stop_does_not_become_a_zero_trial,
+               test_the_token_cap_counts_input_and_output_together,
+               test_the_journal_restores_spend_across_processes,
+               test_an_arm_that_never_ran_is_not_a_zero,
                test_the_entry_point_refuses_before_it_spends,
+               test_a_restarted_run_cannot_buy_a_second_budget,
                test_a_dry_run_measures_the_pipeline_for_free,
                test_the_paid_path_runs_end_to_end_against_a_local_endpoint,
+               test_usage_caliber_fields_reach_the_report,
                test_no_network_was_needed):
         print(f"\n{fn.__name__}")
         fn()

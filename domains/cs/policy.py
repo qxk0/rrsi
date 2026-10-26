@@ -228,6 +228,11 @@ class LLMPolicy:
         if u:
             self.spent["input"] += u.get("input", 0)
             self.spent["output"] += u.get("output", 0)
+            # Absent when the provider does not break them out; kept absent
+            # rather than defaulted to 0, so a report can say "not reported".
+            for extra in ("cached", "reasoning"):
+                if u.get(extra):
+                    self.spent[extra] = self.spent.get(extra, 0) + int(u[extra])
         return self._parse(raw)
 
     def _parse(self, raw: str | None) -> dict:

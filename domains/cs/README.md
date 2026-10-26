@@ -188,16 +188,44 @@ than per reply.
 
 The budget is enforced, not printed: a guard is consulted before every request
 and outside the retry loop, so a refusal sends nothing. `--max-calls` is exact,
-and the token cap charges each call its full `max_tokens` of output, so it can
-only stop early. Actual `usage` from the endpoint is recorded separately — the
-guard never trusts it, because it arrives after the money is gone. Starting a run
-is refused (exit 3) when the measured floor is within 3× of the budget, or when
-`--confirm` is missing. A stop or an API error aborts with exit 2 and prints the
-partial table: a half-measured arm is evidence, a fabricated 0 is not.
+and `--max-tokens` bounds **input + output together** — each call is charged its
+full `max_tokens` of output before it is sent, so the token cap can only stop
+early. Starting a run is refused (exit 3) when the measured floor is within 3× of
+the budget, or when `--confirm` is missing.
 
-`tests/test_cs_probe_budget.py` proves the three properties that could each look
-right and still spend money — nothing is sent, nothing is retried, nothing is
-recorded as a trial — by counting HTTP requests on a fake endpoint.
+The cap covers the **experiment, not the process.** Every request is reserved in
+`runs/cs/probe_spend.jsonl` before it leaves, so stopping and restarting does not
+buy a second allowance: the next run starts from the spent total and prints how
+many calls remain. `--reset-spend` is the only way to authorise more, and it says
+what it is ignoring.
+
+An abort (exit 2) leaves three distinguishable things, and only one of them is a
+result:
+
+| state | meaning | what the report says |
+|---|---|---|
+| measured | a trial file exists | counted in `S`, listed per ticket |
+| **not measured** | no request was sent for it | `not measured`, never a 0 |
+| **interrupted** | requests were sent, no trial was written | `interrupted mid-episode: H_0 / <ticket>` |
+
+An arm with no measurements prints `n/a`, not `0.00`; a paired gain is computed
+only over tickets measured in both arms and is labelled `(n = k paired)` with a
+warning when coverage is partial. Re-running the same command resumes: measured
+trials are reused, only the missing tickets are sent, and the journal carries the
+used budget forward.
+
+Two numbers are reported separately because they answer different questions:
+what this process *could* have spent (the estimate the cap was enforced on) and
+what the provider *says* it charged (real `usage`, including cache hits and
+reasoning tokens when the provider breaks them out). The report prints the ratio
+between them and warns when the input estimator **undercounts** — the one
+direction in which the token cap silently loosens. Neither is an invoice;
+reconcile against the provider's usage page.
+
+`tests/test_cs_probe_budget.py` proves the properties that could each look right
+and still spend money — nothing is sent, nothing is retried, nothing is recorded
+as a trial, and no restart resets the budget — by counting HTTP requests on a
+fake endpoint (80 checks, offline).
 
 The ten hand-written tickets are a **smoke test of the plumbing**, not an effect
 size. If the two arms tie, the result is not "the harness is useless": the

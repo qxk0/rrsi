@@ -98,7 +98,15 @@ _usage = threading.local()
 
 
 def last_usage() -> dict | None:
-    """`{"input": n, "output": n}` for the last call on this thread, or None."""
+    """What the endpoint said the last call cost, or None if it said nothing.
+
+    `input` and `output` are always present when the provider reports usage.
+    `cached` (prompt tokens served from a cache) and `reasoning` (thinking
+    tokens billed on top of, or inside, `completion_tokens` depending on the
+    provider) are present only when the provider reports them -- absent means
+    "did not say", which is not the same as zero and must not be averaged into
+    a bill as if it were.
+    """
     u = getattr(_usage, "value", None)
     return dict(u) if u else None
 
@@ -250,6 +258,12 @@ def _call_vertex(idx: int, mdl: str, sys_prompt: str, prompt: str,
     if u is not None:
         _usage.value = {"input": int(getattr(u, "input_tokens", 0) or 0),
                         "output": int(getattr(u, "output_tokens", 0) or 0)}
+        # Anthropic's `input_tokens` excludes cached reads, which are billed
+        # separately (discounted). Recorded so a bill is not computed from a
+        # silently smaller input count.
+        cached = (getattr(u, "cache_read_input_tokens", 0) or 0)
+        if cached:
+            _usage.value["cached"] = int(cached)
     if not text:
         raise RuntimeError(f"empty response from vertex ({mdl})")
     return text
@@ -330,6 +344,19 @@ def _call_openai(idx: int, mdl: str, sys_prompt: str, prompt: str,
     if u:
         _usage.value = {"input": int(u.get("prompt_tokens") or 0),
                         "output": int(u.get("completion_tokens") or 0)}
+        # Optional, only when the provider bothers to break them out. A cached
+        # prompt token is usually billed at a discount and a reasoning token is
+        # usually billed at the output rate on top of completion_tokens; a bill
+        # computed from prompt+completion alone can therefore be wrong in either
+        # direction, so both are carried through instead of being dropped.
+        cached = ((u.get("prompt_tokens_details") or {}).get("cached_tokens")
+                  or u.get("cache_read_input_tokens") or 0)
+        reason = ((u.get("completion_tokens_details") or {}).get("reasoning_tokens")
+                  or 0)
+        if cached:
+            _usage.value["cached"] = int(cached)
+        if reason:
+            _usage.value["reasoning"] = int(reason)
     return _openai_text(resp, url)
 
 

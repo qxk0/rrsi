@@ -29,7 +29,15 @@ What it refuses to do:
 * retry -- `retries=1`, so a 429 costs one call and stops the run instead of
   silently costing six;
 * continue after a spend limit or an API error. Both abort with exit code 2 and
-  the partial table: a half-measured arm is evidence, a fabricated 0 is not.
+  the partial table: a half-measured arm is evidence, a fabricated 0 is not;
+* forget what an earlier process spent. Every request is reserved in
+  `runs/cs/probe_spend.jsonl` *before* it is sent, so the caps bound the
+  experiment rather than one attempt at it. `--reset-spend` is the only way to
+  get a fresh allowance, and it says so out loud.
+
+Three things the report keeps apart, because a `S` score hides all of them:
+`not measured` (never sent), `measured and failed`, and `interrupted` (a request
+was sent but no trial was written). Only the middle one is a result.
 
 The limit is enforced by a guard installed on `rrsi.llm`, which is consulted
 before the request and outside the retry loop.
@@ -41,8 +49,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -60,23 +70,96 @@ RUNS = ROOT / "runs"
 
 
 # ---------------------------------------------------------------- spending --
+class Journal:
+    """Append-only record of every request this probe ever sent, on disk.
+
+    Why a file: a cap that lives only in a process is a cap on *one attempt*.
+    Stop and restart, and the same `--max-calls 40` authorises another 40 -- so
+    "hard limit" would mean "hard limit per crash". A crash-safe append-only
+    journal is the cheapest thing that survives a kill -9: each line is written
+    and flushed before the request goes out, so a request that was cut off
+    mid-flight is still counted on the next run.
+
+    A torn last line (power loss mid-write) is skipped rather than fatal: it can
+    only lose the record of one call, and every other line still sums.
+
+    Lines are one of
+      {"ev": "reserve", "exp": ..., "calls": 1, "est_in": .., "est_out": ..}
+      {"ev": "settle",  "exp": ..., "in": .., "out": .., "cached": .., ...}
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def totals(self, exp: str | None = None) -> dict:
+        """Sum the journal, optionally for one experiment. Never raises."""
+        total = {"calls": 0, "est_in": 0.0, "est_out": 0.0,
+                 "in": 0, "out": 0, "cached": 0, "reasoning": 0, "bad": 0}
+        if not self.path.exists():
+            return total
+        for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                total["bad"] += 1          # torn line: skip, do not fail the run
+                continue
+            if exp is not None and rec.get("exp") != exp:
+                continue
+            for k in total:
+                if k != "bad":
+                    total[k] += rec.get(k) or 0
+        return total
+
+    def append(self, rec: dict) -> None:
+        rec = dict(rec)
+        rec["t"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+
 class Ledger:
-    """Counts before it spends.
+    """Counts before it spends, and remembers across processes.
 
     `calls` is exact. Tokens are a deliberately pessimistic estimate -- every
     call is charged its full `max_tokens` of output -- so the token cap can only
-    stop early, never late. Actual usage from the endpoint is recorded
-    separately and is what the report shows; the guard never trusts it, because
-    it arrives after the money is gone.
+    stop early, never late. `est_in` and `est_out` are kept apart so the report
+    can show how the *input* estimator compares with what the provider actually
+    charged; a single combined number could hide a systematic undercount in one
+    half behind slack in the other.
+
+    The cap is on the experiment, not on the process: counters start from the
+    journal, so a resumed run has less budget left, not a fresh allowance.
     """
 
-    def __init__(self, max_calls: int, max_tokens: int):
+    def __init__(self, max_calls: int, max_tokens: int,
+                 journal: Journal | None = None, exp: str = "",
+                 reset: bool = False):
         self.max_calls, self.max_tokens = max_calls, max_tokens
-        self.calls = 0
-        self.est = 0.0
-        self.actual_in = 0
-        self.actual_out = 0
+        self.journal, self.exp = journal, exp
+        before = journal.totals(exp) if (journal and exp and not reset) else {}
+        self.restored = {"calls": int(before.get("calls") or 0),
+                         "est": float(before.get("est_in") or 0)
+                         + float(before.get("est_out") or 0),
+                         "in": int(before.get("in") or 0),
+                         "out": int(before.get("out") or 0)}
+        self.calls = int(before.get("calls") or 0)
+        self.est_in = float(before.get("est_in") or 0)
+        self.est_out = float(before.get("est_out") or 0)
+        self.actual_in = int(before.get("in") or 0)
+        self.actual_out = int(before.get("out") or 0)
+        self.cached = int(before.get("cached") or 0)
+        self.reasoning = int(before.get("reasoning") or 0)
         self.stopped: str | None = None
+
+    @property
+    def est(self) -> float:
+        return self.est_in + self.est_out
 
     def guard(self, info: dict) -> None:
         if self.stopped:
@@ -88,17 +171,33 @@ class Ledger:
                             f"used, the next request was refused")
             raise llm.BudgetExceeded(self.stopped)
         if self.est + pin + pout > self.max_tokens:
-            self.stopped = (f"token limit reached: est. used {self.est:,.0f}, "
+            self.stopped = (f"token limit reached: est. used {self.est:,.0f}"
+                            f" (in {self.est_in:,.0f} + out {self.est_out:,.0f}), "
                             f"next call ~{pin + pout:,.0f}, cap "
                             f"{self.max_tokens:,}")
             raise llm.BudgetExceeded(self.stopped)
         self.calls += 1
-        self.est += pin + pout
+        self.est_in += pin
+        self.est_out += pout
+        if self.journal:
+            # Reserve on disk BEFORE the request leaves: if this process is
+            # killed during the call, the next run must still know it happened.
+            self.journal.append({"ev": "reserve", "exp": self.exp, "calls": 1,
+                                 "est_in": pin, "est_out": pout})
 
     def charge(self, usage: dict | None) -> None:
-        if usage:
-            self.actual_in += int(usage.get("input") or 0)
-            self.actual_out += int(usage.get("output") or 0)
+        if not usage:
+            return
+        self.actual_in += int(usage.get("input") or 0)
+        self.actual_out += int(usage.get("output") or 0)
+        self.cached += int(usage.get("cached") or 0)
+        self.reasoning += int(usage.get("reasoning") or 0)
+        if self.journal:
+            self.journal.append({"ev": "settle", "exp": self.exp,
+                                 "in": int(usage.get("input") or 0),
+                                 "out": int(usage.get("output") or 0),
+                                 "cached": int(usage.get("cached") or 0),
+                                 "reasoning": int(usage.get("reasoning") or 0)})
 
 
 def est_tokens(s: str) -> float:
@@ -169,12 +268,16 @@ def _trial_file(run: Run, job: str, tid: str, j: int) -> Path:
 
 
 def arm_stats(domain, run: Run, job: str, ids: list[str], k: int) -> dict:
-    recs = []
+    recs, missing = [], []
     for tid in ids:
+        got = 0
         for j in range(k):
             r = domain.load_trial(run.runs, job, tid, j)
             if r:
                 recs.append(r)
+                got += 1
+        if got < k:
+            missing.append(tid)
     calls = sum(len(r.get("audit") or []) for r in recs)
     ok_calls = sum(1 for r in recs for a in (r.get("audit") or []) if a.get("ok"))
     forbidden = sum(1 for r in recs
@@ -192,6 +295,8 @@ def arm_stats(domain, run: Run, job: str, ids: list[str], k: int) -> dict:
                                - 60 * (r.get("steps") or 0)) // 120)
     n = len(recs) or 1
     return {"n": len(recs),
+            "expected": len(ids) * k,
+            "missing": missing,
             "S": sum(1 for r in recs if r.get("ok")) / n,
             "tool_ok": (ok_calls / calls) if calls else 0.0,
             "call_count": calls,
@@ -233,13 +338,21 @@ def main() -> int:
     ap.add_argument("--max-calls", type=int, default=80,
                     help="hard cap on model calls, checked before each request")
     ap.add_argument("--max-tokens", type=int, default=300_000,
-                    help="hard cap on estimated input+output tokens")
+                    help="hard cap on the estimated input+output tokens of the "
+                         "whole experiment, not one side of it")
     ap.add_argument("--price-in", type=float, default=0.0, help="USD per 1M input")
     ap.add_argument("--price-out", type=float, default=0.0, help="USD per 1M output")
     ap.add_argument("--dry-run", action="store_true",
                     help="scripted brain, zero spend; validates the pipeline")
     ap.add_argument("--confirm", action="store_true",
                     help="required for a real (paid) run")
+    ap.add_argument("--spend-ledger", default=None,
+                    help="where to record every request (default "
+                         "runs/cs/probe_spend.jsonl; env RRSI_CS_SPEND_LEDGER)")
+    ap.add_argument("--reset-spend", action="store_true",
+                    help="ignore what this experiment already spent in an "
+                         "earlier process. The caps then no longer bound the "
+                         "whole experiment -- say why, out loud")
     args = ap.parse_args()
 
     os.environ["RRSI_CS_TASKSET"] = "legacy" if args.set == "legacy" else "generated"
@@ -326,11 +439,39 @@ def main() -> int:
     else:
         salt = "dry-run"
 
-    ledger = Ledger(args.max_calls, args.max_tokens)
+    # Identity of the *experiment* (not of one arm or one ticket): the same
+    # tickets, the same model, the same number of trials. The spend journal is
+    # keyed by it, so resuming this experiment has less budget left, while a
+    # genuinely different experiment gets its own allowance.
+    exp = _digest([salt, args.set, args.k, len(ids)] + sorted(ids))
+    ledger_path = Path(args.spend_ledger or os.environ.get("RRSI_CS_SPEND_LEDGER")
+                       or (RUNS / "cs" / "probe_spend.jsonl"))
+    journal = None if args.dry_run else Journal(ledger_path)
+    ledger = Ledger(args.max_calls, args.max_tokens, journal=journal, exp=exp,
+                    reset=args.reset_spend)
     if not args.dry_run:
+        if args.reset_spend:
+            print(f"\n! --reset-spend: ignoring {ledger.restored['calls']} calls "
+                  f"already spent on this experiment. The cap now bounds this "
+                  f"process, not the experiment: total spend will exceed "
+                  f"{args.max_calls} calls if you do this twice.")
+        if ledger.restored["calls"]:
+            print(f"\nresuming experiment {exp}: an earlier process spent "
+                  f"{ledger.restored['calls']} calls, est "
+                  f"{ledger.restored['est']:,.0f} tokens "
+                  f"(provider: in {ledger.restored['in']:,} out "
+                  f"{ledger.restored['out']:,}). The cap covers the whole "
+                  f"experiment, so only "
+                  f"{max(0, args.max_calls - ledger.calls)} calls remain.")
+        if ledger.calls >= args.max_calls or ledger.est >= args.max_tokens:
+            print(f"\nrefusing to start: this experiment has already used its "
+                  f"budget ({ledger.calls} calls, est {ledger.est:,.0f} tokens). "
+                  f"Raise --max-calls / --max-tokens, or pass --reset-spend to "
+                  f"authorise more spending.")
+            return 3
         llm.set_guard(ledger.guard)
 
-    out, aborted, reused_n = {}, None, 0
+    out, aborted, reused_n, in_flight = {}, None, 0, None
     try:
         for arm, ref in arms:
             # The job name carries the *measurement's* identity: which harness,
@@ -338,14 +479,19 @@ def main() -> int:
             # in the digest a second paid run against a different backend would
             # find yesterday's trial files, report "reused", spend nothing and
             # hand back someone else's numbers.
-            job = f"probe_{arm}_{_digest([salt, ref, args.set, args.k, len(ids)]
-                                         + sorted(ids))}"
+            job = f"probe_{arm}_{exp}"
             wt = run.checkout(f"probe_{arm}", ref)
             print(f"\n[{arm}] {ref[:8]} -> {wt.relative_to(ROOT)}  job={job}")
             for tid in ids:
                 reused = _trial_file(run, job, tid, 0).exists()
+                # Remembered so an abort can say "this one was cut off in the
+                # middle" instead of lumping it in with "never started". The two
+                # are different facts about the run and only one of them is a
+                # measurement gap the operator should re-measure.
+                in_flight = (arm, tid)
                 domain.run(wt, run.runs, job, [tid], args.k)
                 rec = domain.load_trial(run.runs, job, tid, 0) or {}
+                in_flight = None
                 if rec.get("reason") == "policy raised":
                     raise _Abort(f"{arm}/{tid}: {rec.get('error')}")
                 if not reused and not args.dry_run:
@@ -368,44 +514,82 @@ def main() -> int:
     finally:
         llm.set_guard(None)
 
+    # Every arm is read back from the trial files, including the ones the loop
+    # never got to. Deciding "which arms ran" from how far the loop progressed
+    # would make a budget stop look like a missing arm instead of a partial one,
+    # and the report is supposed to describe the files, not the control flow.
+    for arm, _ in arms:
+        if arm not in out:
+            out[arm] = arm_stats(domain, run, f"probe_{arm}_{exp}", ids, args.k)
+
     print(f"\n{'arm':<8}{'S':>7}{'tool_ok':>9}{'forbid':>8}{'decide':>8}"
-          f"{'in_tok':>9}{'out_tok':>9}{'trials':>8}")
+          f"{'in_tok':>9}{'out_tok':>9}{'trials':>10}")
     for arm, _ in arms:
         s = out.get(arm)
         if not s:
-            print(f"{arm:<8}{'(aborted)':>7}")
+            print(f"{arm:<8}{'(no measurement)':>10}")
+            continue
+        cov = f"{s['n']}/{s['expected']}"
+        if not s["n"]:
+            # An arm with no measurements is not an arm that scored zero. Printing
+            # 0.00 here would be the most expensive kind of misreport: it looks
+            # like a result and it is an absence.
+            print(f"{arm:<8}{'n/a':>7}{'-':>9}{'-':>8}{'-':>8}{'-':>9}{'-':>9}"
+                  f"{cov:>10}")
             continue
         print(f"{arm:<8}{s['S']:>7.2f}{s['tool_ok']:>9.2f}"
               f"{s['forbidden_rate']:>8.2f}{s['decisions']:>8.2f}"
-              f"{s['in']:>9,}{s['out']:>9,}{s['n']:>8}")
+              f"{s['in']:>9,}{s['out']:>9,}{cov:>10}")
 
     for arm, _ in arms:
         s = out.get(arm)
-        if not s or s["S"] == 1.0:
+        if not s or not s["recs"]:
+            continue                      # nothing measured: no distribution to show
+        hist = failure_hist(s["recs"])
+        if not hist:
             continue
         print(f"\nfailure reasons [{arm}]:")
-        for k, v in failure_hist(s["recs"]).items():
+        for k, v in hist.items():
             print(f"  {v:>2}x  {k}")
 
     if len(out) == 2:
         a = {r["task_id"]: r for r in out["H_0"]["recs"]}
         b = {r["task_id"]: r for r in out["H_evo"]["recs"]}
         print("\npaired per ticket (same ticket, same state, both arms):")
+        paired, unmeasured = [], []
         for tid in ids:
-            x, y = a.get(tid, {}), b.get(tid, {})
+            x, y = a.get(tid), b.get(tid)
+            if x is None or y is None:
+                # Not measured is not a failure. Saying "neither" here would turn
+                # a budget stop into a wrong answer about the model.
+                unmeasured.append(tid)
+                print(f"  {tid:<28} {'not measured'}")
+                continue
+            paired.append((x, y))
             mark = {(True, True): "both", (False, False): "neither",
                     (True, False): "H_0 only",
                     (False, True): "H_evo only"}[
                 (bool(x.get("ok")), bool(y.get("ok")))]
             print(f"  {tid:<28} H_0={'ok' if x.get('ok') else '--'} "
                   f"H_evo={'ok' if y.get('ok') else '--'}  {mark}")
-        gain = out["H_evo"]["S"] - out["H_0"]["S"]
-        print(f"\npaired gain: {gain:+.2f}")
-        if abs(gain) < 1e-9:
-            print("  a tie does not by itself mean the scaffold is useless: check "
-                  "whether the model already solved everything, or whether the "
-                  "failures moved (more decisions, fewer forbidden actions) "
-                  "without changing the outcome.")
+
+        if paired:
+            s0 = sum(1 for x, _ in paired if x.get("ok")) / len(paired)
+            s1 = sum(1 for _, y in paired if y.get("ok")) / len(paired)
+            gain = s1 - s0
+            tag = (f" (n={len(paired)} paired)" if unmeasured
+                   else f" (n={len(paired)})")
+            print(f"\npaired gain{tag}: {gain:+.2f}"
+                  f"   H_0 {s0:.2f} -> H_evo {s1:.2f}")
+            if unmeasured:
+                print(f"  ! {len(unmeasured)} of {len(ids)} tickets were not "
+                      f"measured in both arms, so this is a partial comparison "
+                      f"and must not be reported as the probe's result")
+            if abs(gain) < 1e-9:
+                print("  a tie does not by itself mean the scaffold is useless: "
+                      "check whether the model already solved everything, or "
+                      "whether the failures moved (more decisions, fewer "
+                      "forbidden actions) without changing the outcome.")
 
     # Two different numbers, kept apart on purpose. The ledger is the *cap*: it
     # charged every call before sending it, so it bounds what this process could
@@ -425,23 +609,91 @@ def main() -> int:
               f"made (cap {args.max_calls} calls / {args.max_tokens:,} tokens "
               f"would apply to a paid run)")
     else:
-        print(f"\nspend this process: {ledger.calls} calls, est {ledger.est:,.0f} "
-              f"tokens (cap {args.max_calls} calls / {args.max_tokens:,} tokens)")
-        print(f"bill across measured trials: in {billed_in:,} out {billed_out:,}"
+        print(f"\nbudget scope: experiment {exp}, cap {args.max_calls} calls / "
+              f"{args.max_tokens:,} est. tokens")
+        print(f"  spent by this experiment: {ledger.calls} calls, est "
+              f"{ledger.est:,.0f} (in {ledger.est_in:,.0f} + out "
+              f"{ledger.est_out:,.0f})")
+        if ledger.restored["calls"]:
+            print(f"    of which before this process: {ledger.restored['calls']} "
+                  f"calls, est {ledger.restored['est']:,.0f} "
+                  f"(from {ledger_path})")
+        all_time = journal.totals() if journal else {}
+        if all_time:
+            print(f"  journal total, all experiments: {all_time['calls']:,} calls"
+                  f" (in {all_time['in']:,} out {all_time['out']:,})"
+                  + (f", {all_time['bad']} unreadable line(s) skipped"
+                     if all_time.get("bad") else ""))
+
+        print(f"\nbill across measured trials: in {billed_in:,} out {billed_out:,}"
               + (f"  [{reused_n} trial(s) reused from an earlier run]"
                  if reused_n else ""))
         if orphan_in or orphan_out:
             print(f"  plus an interrupted trial: in {orphan_in:,} out "
                   f"{orphan_out:,}  (nothing was written for it)")
+
+        # The provider's number, not ours. Two things it can tell us that the
+        # guard cannot: whether the input estimator is optimistic (which would
+        # make the token cap looser than it looks) and whether anything is being
+        # billed outside prompt/completion (cache reads, reasoning tokens).
+        if ledger.actual_in or ledger.actual_out:
+            ratio = (ledger.actual_in / ledger.est_in) if ledger.est_in else 0.0
+            print(f"\nbilling caliber (provider-reported usage, {ledger.calls} "
+                  f"calls):")
+            print(f"  input : est {ledger.est_in:,.0f} -> charged "
+                  f"{ledger.actual_in:,}  ({ratio:.2f}x the estimate)" if ledger.est_in
+                  else f"  input : charged {ledger.actual_in:,}")
+            print(f"  output: ceiling {ledger.est_out:,.0f} -> charged "
+                  f"{ledger.actual_out:,}  (the cap charges max_tokens per call)")
+            if ratio > 1.05:
+                print(f"  ! the input estimate UNDERCOUNTS by "
+                      f"{(ratio - 1) * 100:.0f}%: the token cap is looser than "
+                      f"it appears. The call cap is unaffected.")
+            if ledger.cached:
+                print(f"  cache : {ledger.cached:,} input tokens were cache "
+                      f"hits; the provider may bill them at a discount, so the "
+                      f"real cost can be lower than the estimate")
+            if ledger.reasoning:
+                print(f"  reason: {ledger.reasoning:,} reasoning tokens were "
+                      f"reported separately; several providers bill those at the "
+                      f"output rate on top of `completion_tokens`")
+            print("  this is the endpoint's claim, not an invoice: reconcile it "
+                  "against the provider's own usage page after the run")
+
         if args.price_in or args.price_out:
             usd = ((billed_in + orphan_in) * args.price_in
                    + (billed_out + orphan_out) * args.price_out) / 1e6
-            print(f"       ~${usd:.4f} at ${args.price_in}/M in, "
-                  f"${args.price_out}/M out")
+            print(f"\n  ~${usd:.4f} at ${args.price_in}/M in, "
+                  f"${args.price_out}/M out (from provider token counts, before "
+                  f"any cache discount)")
     if aborted:
-        print(f"\nABORTED: {aborted}\n"
-              f"the table above is what was actually measured; no request was "
-              f"retried and no trial was filled in")
+        print(f"\nABORTED: {aborted}")
+        if in_flight:
+            print(f"interrupted mid-episode: {in_flight[0]} / {in_flight[1]} "
+                  f"-- no trial file was written, so it is neither a pass nor a "
+                  f"fail, it is a measurement that does not exist")
+        # Read the trial files rather than the in-memory summary: on an abort the
+        # arm that was cut off never reached arm_stats(), and listing "all ten
+        # missing" for it would understate what was actually measured.
+        remaining = {}
+        for arm, _ in arms:
+            job = f"probe_{arm}_{exp}"
+            remaining[arm] = [tid for tid in ids
+                              if not all(_trial_file(run, job, tid, j).exists()
+                                         for j in range(args.k))]
+        if any(remaining.values()):
+            print("\nnot measured (not failures -- do not count them as a 0):")
+            for arm, _ in arms:
+                if remaining[arm]:
+                    print(f"  {arm:<7}{len(remaining[arm])}/{len(ids)} ticket(s): "
+                          f"{', '.join(remaining[arm])}")
+                else:
+                    print(f"  {arm:<7}complete")
+        print("\nresume: re-run the same command. Measured trials are reused, "
+              "only the missing tickets are sent, and the spend journal "
+              f"({ledger_path.name}) carries the used budget forward so the caps "
+              "still bound the whole experiment rather than this process.")
+        print("no request was retried, and no trial was filled in.")
         return 2
     return 0
 
