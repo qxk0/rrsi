@@ -1,0 +1,32 @@
+{
+ "_doc": "Customer-service instance: 10 multi-tool tickets, simulated business backend, frozen scripted policy by default (RRSI_CS_POLICY=llm swaps in a real model behind the same protocol). S = 任务成功率 over 10 x k = 20 trials; C = simulated policy tokens per trial; extras carry 错误工具调用率 and 平均交互轮数, and both feed the domain guards. delta is fixed so a run needs no calibration. repair_rounds = 0 keeps a screened-out candidate from being sent back for repair, which makes the offline demo deterministic.",
+ "T": 4,
+ "k": 2,
+ "m": 2,
+ "b_min": 1,
+ "b_max": 4,
+ "w": 3,
+ "m_draft": 1,
+ "delta": 0.02,
+ "delta_z": 2.0,
+ "beta0": 0.15,
+ "beta1": 4.0,
+ "w_s": 20.0,
+ "w_c": 5.0,
+ "w_n": 0.5,
+ "n_prune": 4,
+ "repair_rounds": 0,
+ "invalid_missing_frac": 0.2,
+ "n_fail_traces": 4,
+ "n_success_traces": 2,
+ "eval_parallel": 1,
+ "max_wrong_tool_rise": 0.1,
+ "max_turn_rise": 1.5,
+ "proposer_model": "claude-opus-4-8",
+ "analyst_model": "claude-opus-4-8",
+ "critic_model": "claude-opus-4-8",
+ "smoke_tasks": [
+  "cs-order-status",
+  "cs-refund-happy"
+ ]
+}
