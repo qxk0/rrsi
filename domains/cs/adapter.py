@@ -48,6 +48,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent))
 sys.path.insert(0, str(HERE))
 
+from rrsi import llm                     # noqa: E402  (spend guard)
 from rrsi.domain import Domain          # noqa: E402
 from rrsi.evaluate import TaskResult    # noqa: E402
 import briefs                            # noqa: E402
@@ -210,6 +211,15 @@ class CSDomain(Domain):
                                 "audit": [{"tool": t, "args": a, "ok": o, "code": c}
                                           for t, a, o, c in world.audit],
                                 "error": None})
+                except llm.BudgetExceeded as e:
+                    # A local spend limit is not a trial result, so it must not
+                    # be written as one: a 0 here would be a fabricated
+                    # observation, and on the next run the file would be reused
+                    # as if it were a measurement. Hand the bill collected so far
+                    # back to the caller through the exception, so an aborted run
+                    # still reports what it really spent, then stop everything.
+                    e.policy_spent = dict(getattr(brain, "spent", None) or {})
+                    raise
                 except P.PolicyError as e:        # the brain failed, not the harness
                     rec.update({"answer": "", "turns": 0, "tokens": 0, "steps": 0,
                                 "notes": [], "ok": False,

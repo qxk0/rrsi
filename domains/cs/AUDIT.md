@@ -172,6 +172,53 @@ Prompt caching would cut the repeated system block substantially. It is not
 implemented because it needs a provider-specific field; `rrsi.llm` already has
 `cache_prefix` for the search roles, which is where most of the tokens go.
 
+### F12 — the spend limit was a printout, not a limit (blocker for a paid run)
+
+The probe is supposed to be capped. Before it was written, nothing in the paid
+path enforced a cap at all, and three separate mechanisms would have defeated a
+naive one:
+
+1. **There was no budget object.** `LLMPolicy.act` called `llm.generate(...)`
+   directly. A `--max-calls` flag that is only compared after the fact is a
+   warning, not a limit.
+2. **The retry loop swallowed any exception a guard would raise.** `generate`
+   wraps each attempt in `except Exception` to rotate endpoints. A guard that
+   refuses by raising would be read as "this endpoint failed", and retried —
+   six times by default, i.e. six times the reported cost.
+3. **A stop became evidence.** `Domain.run` catches `Exception` to record a
+   crashed harness as a ticket scoring 0. A budget stop written to disk that way
+   is worse than a lost run: the report gains a fabricated 0, and the next run
+   finds the file, calls it resume-safe, and never measures the ticket.
+
+Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
+**before** the request and **outside** the retry `try`; `LLMPolicy` defaults to
+`retries=1` and a 512-token action budget; `adapter.run` re-raises a spend stop
+instead of writing it, and carries the partial bill out on the exception so an
+aborted run still reports what it really spent.
+
+Evidence: `tests/test_cs_probe_budget.py`, 39 checks against a request-counting
+fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
+(0 requests), `the guard is consulted exactly once, not six times`, `one token
+short refuses before sending`, and `no trial file was written for the
+interrupted ticket`. The unit that matters here is "how many HTTP requests left
+the process"; any weaker assertion would pass on the broken version too.
+
+### F13 — failures were reported as the agent's own reply
+
+Every legacy grader returned `ep.answer[:160]` as its detail, so four different
+root causes (missing parameter, wrong route, unreached policy, unretried
+timeout) all arrived in the report as `抱歉，暂时无法处理您的请求：…`. Two
+consumers were misled by that: the analyst, which reads these strings to decide
+what to edit, and the probe's failure histogram, which is one of the six metrics
+the probe exists to produce.
+
+Fixed: each grader now accumulates the violated *criteria* and returns them
+joined (`no order lookup: the reply was written without the backend`;
+`goal 2 not done: no voucher issued`). Pass/fail is unchanged, so no historical
+trajectory moves; only the text written into new trials is different. The probe
+now counts criteria rather than first-clauses, which turns the histogram into a
+to-do list.
+
 ## What this audit does not tell you
 
 * Whether a real model makes these mistakes, and whether fixing them moves the
@@ -184,4 +231,9 @@ implemented because it needs a provider-specific field; `rrsi.llm` already has
   `test` are not independent of the hypothesis; and a scripted brain is
   deterministic, so `k` buys no variance information.
 * Whether the evolved `H_4` helps a real model. That is the one number worth
-  paying for, and it is a 2×2 matrix, not a ten-round run.
+  paying for, and it is a 2×2 matrix, not a ten-round run. `probe.py` measures
+  exactly that cell, paired, under a hard cap; it has been run to completion
+  with a scripted brain and never against a paid endpoint, so the guard is
+  proven by test rather than by surviving a real 429 storm. The first paid run
+  should be treated as a smoke test of the *plumbing* — if both arms tie, the
+  useful output is the failure traces, not the score.

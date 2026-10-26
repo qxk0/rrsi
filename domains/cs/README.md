@@ -9,6 +9,8 @@ refusal — and the harness is scored on four metrics at once, not just success.
 ```bash
 python3 domains/cs/run_demo.py            # full baseline + 4 rounds, ~20s
 python3 domains/cs/run_demo.py --reset    # start over (archives the old run)
+python3 domains/cs/generalize.py          # H_0 vs evolved across four splits, free
+python3 domains/cs/probe.py --dry-run     # the paid experiment's code path, free
 ```
 
 `--reset` never deletes: the previous state is renamed to
@@ -155,6 +157,55 @@ Three caveats keep this from being a result:
   and test columns are *not* independent of the hypothesis;
 * `k=2` on a deterministic brain is duplication, not variance. `k` only buys
   information once a model is behind the protocol.
+
+## The capped probe: H₀ vs H_evo under a real model
+
+The matrix above costs nothing because a scripted brain answers. It also cannot
+answer the only question that matters commercially: **does a scaffold evolved
+against a stand-in still help when a real model is behind the protocol?**
+`probe.py` pays for exactly that cell and nothing else.
+
+```bash
+python3 domains/cs/probe.py --dry-run                     # free: same code path
+python3 domains/cs/probe.py --limit 10 --confirm \
+        --max-calls 80 --max-tokens 200000                # paid, capped
+```
+
+The design is deliberately narrow:
+
+* **paired, not two batches.** The same ticket, the same initial state, the same
+  graders, both harnesses. Differencing within a ticket removes task difficulty,
+  which is the dominant term when the sample is ten.
+* **no evolution.** No proposer, no critic, no analyst, no rounds. This measures
+  transfer of an existing scaffold, not the search.
+* **one model, `temperature=0.0`, `retries=1`.** A probe that silently retries a
+  429 six times spends six times what it reports.
+
+Six numbers come out, because "same score" and "same behaviour" are different
+claims: 任务成功率, 工具调用成功率, 错误操作率 (forbidden actions), 平均决策次数,
+实际 input/output tokens, and a failure histogram counted per *criterion* rather
+than per reply.
+
+The budget is enforced, not printed: a guard is consulted before every request
+and outside the retry loop, so a refusal sends nothing. `--max-calls` is exact,
+and the token cap charges each call its full `max_tokens` of output, so it can
+only stop early. Actual `usage` from the endpoint is recorded separately — the
+guard never trusts it, because it arrives after the money is gone. Starting a run
+is refused (exit 3) when the measured floor is within 3× of the budget, or when
+`--confirm` is missing. A stop or an API error aborts with exit 2 and prints the
+partial table: a half-measured arm is evidence, a fabricated 0 is not.
+
+`tests/test_cs_probe_budget.py` proves the three properties that could each look
+right and still spend money — nothing is sent, nothing is retried, nothing is
+recorded as a trial — by counting HTTP requests on a fake endpoint.
+
+The ten hand-written tickets are a **smoke test of the plumbing**, not an effect
+size. If the two arms tie, the result is not "the harness is useless": the
+failure traces say whether the model already solved everything (no headroom), or
+whether the failures moved (more decisions, fewer forbidden actions) without
+crossing the pass line. Only after the probe runs clean should the independent
+`test` split be measured — and `H_evo` must not be edited against `test`
+afterwards, or the number is a training score.
 
 ## The evolvable object
 

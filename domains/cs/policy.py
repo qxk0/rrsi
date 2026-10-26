@@ -165,9 +165,16 @@ class LLMPolicy:
 
     name = "llm"
 
-    def __init__(self, session: dict | None = None, model: str | None = None):
+    def __init__(self, session: dict | None = None, model: str | None = None,
+                 retries: int = 1, max_tokens: int = 512):
         self.session = session or {"customer_id": "C1", "member_id": "M2001"}
         self.model = model
+        # One attempt by default: a probe that silently retries a 429 six times
+        # spends six times what it reported. `max_tokens` is small on purpose --
+        # an action is a JSON object of a few dozen tokens, and inheriting the
+        # 20k search default would be an invitation to bill 20k per decision.
+        self.retries = max(1, int(retries))
+        self.max_tokens = int(max_tokens)
         self.spent = {"input": 0, "output": 0, "calls": 0}
         self.degraded = 0            # replies that were not a usable action
 
@@ -207,7 +214,13 @@ class LLMPolicy:
             raw = llm.generate(self._prompt(text, observations),
                                system=system or self._system(tools or []),
                                json_only=True, model=self.model,
-                               temperature=0.0)
+                               temperature=0.0, max_retries=self.retries,
+                               max_tokens=self.max_tokens)
+        except llm.BudgetExceeded:
+            # A local limit is not a policy failure: it must stop the whole run,
+            # not be recorded as one ticket scoring 0 and then be retried for the
+            # remaining tickets.
+            raise
         except Exception as e:                                # noqa: BLE001
             raise PolicyError(f"{type(e).__name__}: {e}") from None
         u = llm.last_usage()
@@ -252,7 +265,16 @@ class LLMPolicy:
 
 def build(name: str | None = None, session: dict | None = None):
     import os
+    if isinstance(name, dict):
+        # `build(session)` positionally: the session is the argument everyone
+        # passes, so accept it there instead of dying on `dict.lower()`.
+        name, session = None, name
     name = (name or os.environ.get("RRSI_CS_POLICY") or "scripted").lower()
     if name == "llm":
-        return LLMPolicy(session, model=os.environ.get("RRSI_CS_MODEL") or None)
+        return LLMPolicy(
+            session,
+            model=os.environ.get("RRSI_CS_MODEL") or None,
+            retries=int(os.environ.get("RRSI_CS_RETRIES") or 1),
+            max_tokens=int(os.environ.get("RRSI_CS_MAX_TOKENS") or 512),
+        )
     return ScriptedPolicy(session)

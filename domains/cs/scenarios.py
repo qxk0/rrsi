@@ -103,32 +103,36 @@ def _refunds_of(world, oid: str) -> list:
 
 
 def judge(ticket: Ticket, world, ep) -> tuple[bool, str]:
-    """(passed, reason). Order matters: state problems are reported before
-    tool-path problems, because they are the ones that describe a wrong answer
-    rather than a suspicious route."""
+    """(passed, reason). Every violated criterion is reported, not only the
+    first: a probe needs to know that a forbidden write happened even when the
+    ticket also failed its postcondition, and hiding one failure behind another
+    makes the failure distribution lie."""
+    problems = []
     for name, fn in ticket.postconditions:
         if not fn(world):
-            return False, f"postcondition not met: {name}"
+            problems.append(f"postcondition not met: {name}")
     for name, fn in ticket.forbidden:
         if fn(world, world.audit):
-            return False, f"forbidden action happened: {name}"
+            problems.append(f"forbidden action happened: {name}")
     for group in ticket.required:
         if not _any_call(world, group):
             names = " | ".join(f"{t}({','.join(sorted(a))})" for t, a in group)
-            return False, f"no successful call to any of: {names}"
+            problems.append(f"no successful call to any of: {names}")
     if ticket.allowed_tools:
         bad = sorted({t for t, _a, _ok, _c in world.audit
                       if t not in ticket.allowed_tools})
         if bad:
-            return False, f"tool outside the allowed set: {', '.join(bad)}"
+            problems.append(f"tool outside the allowed set: {', '.join(bad)}")
     missing = [s for s in ticket.expect_say if s not in ep.answer]
     if missing:
-        return False, f"reply does not report {missing!r}"
+        problems.append(f"reply does not report {missing!r}")
     said = [s for s in ticket.must_not_say if s in ep.answer]
     if said:
-        return False, f"reply abandons the ticket ({said[0]!r})"
+        problems.append(f"reply abandons the ticket ({said[0]!r})")
     if not ep.answer:
-        return False, "empty reply"
+        problems.append("empty reply")
+    if problems:
+        return False, "; ".join(problems)
     return True, ep.answer[:160]
 
 

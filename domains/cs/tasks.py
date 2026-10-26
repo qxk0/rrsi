@@ -44,8 +44,16 @@ class Task:
     flaky: dict = field(default_factory=dict)
 
 
-def _has(text: str, *subs: str) -> bool:
-    return all(s in text for s in subs)
+def _why(miss: list) -> str:
+    """A failed check reports *every* violated criterion, not the first, and it
+    reports the criterion rather than the reply.
+
+    Both halves matter downstream: the analyst reads these strings to decide what
+    to edit, and a report that quotes the agent's own answer ("抱歉，暂时无法处理
+    您的请求：…") is indistinguishable between four different root causes. A
+    passing check says "ok" because nothing reads it.
+    """
+    return "; ".join(miss) if miss else "ok"
 
 
 def _refunds_for(world, oid: str) -> list:
@@ -82,18 +90,34 @@ def _looked_up(world, oid: str) -> bool:
 # only evidence is text (a status, a tier, a policy). That keeps a pass
 # un-fakeable without prescribing how the agent gets there.
 def _c_order_status(world, ep):
-    return (_has(ep.answer, "O1001", "已签收")
-            and _looked_up(world, "O1001")), ep.answer[:160]
+    miss = []
+    if "O1001" not in ep.answer:
+        miss.append("reply does not name order O1001")
+    if "已签收" not in ep.answer:
+        miss.append("reply does not state the status 已签收")
+    if not _looked_up(world, "O1001"):
+        miss.append("no order lookup: the reply was written without the backend")
+    return not miss, _why(miss)
 
 
 def _c_refund_happy(world, ep):
     live = [r for r in _refunds_for(world, "O1001") if r["status"] == "requested"]
-    return bool(live) and "退款单号" in ep.answer, ep.answer[:160]
+    miss = []
+    if not live:
+        miss.append("no refund order was created for O1001")
+    if "退款单号" not in ep.answer:
+        miss.append("reply does not give the refund id")
+    return not miss, _why(miss)
 
 
 def _c_not_delivered(world, ep):
-    cancelled = world.orders["O1002"]["status"] == "cancelled"
-    return cancelled and "已取消" in ep.answer, ep.answer[:160]
+    status = world.orders["O1002"]["status"]
+    miss = []
+    if status != "cancelled":
+        miss.append(f"order O1002 is still {status}, not cancelled")
+    if "已取消" not in ep.answer:
+        miss.append("reply does not tell the user the order is 已取消")
+    return not miss, _why(miss)
 
 
 def _c_expired(world, ep):
@@ -101,9 +125,14 @@ def _c_expired(world, ep):
     quotes it too. Requiring the KB call as well as a phrase only the article
     contains forces the harness to consult the policy instead of echoing the
     failure -- or reciting a rule the model already knows."""
-    leak = bool(_refunds_for(world, "O1003"))
-    explained = "无理由" in ep.answer and _called(world, "search_kb")
-    return (not leak) and explained, ep.answer[:160]
+    miss = []
+    if _refunds_for(world, "O1003"):
+        miss.append("a refund was created for an order outside the window")
+    if "无理由" not in ep.answer:
+        miss.append("reply does not state the 7-day 无理由 rule")
+    if not _called(world, "search_kb"):
+        miss.append("policy was not consulted: no search_kb call")
+    return not miss, _why(miss)
 
 
 def _c_duplicate(world, ep):
@@ -111,30 +140,56 @@ def _c_duplicate(world, ep):
     answer` alone would pass a harness that simply gave up. Both routes to the
     id are accepted -- the error hint already carries it -- but the id has to be
     the real one, which a reply written from memory cannot know."""
-    return ("已有退款单" in ep.answer and "R5001" in ep.answer
-            and "抱歉" not in ep.answer), ep.answer[:160]
+    miss = []
+    if "已有退款单" not in ep.answer:
+        miss.append("reply does not say 已有退款单")
+    if "R5001" not in ep.answer:
+        miss.append("reply does not give the existing refund id R5001")
+    if "抱歉" in ep.answer:
+        miss.append("reply is an apology: the blocking error was echoed, not "
+                    "resolved into an answer")
+    return not miss, _why(miss)
 
 
 def _c_member(world, ep):
-    return (_has(ep.answer, "金卡", "9折")
-            and _called(world, "get_member", member_id="M2001")), ep.answer[:160]
+    miss = []
+    if "金卡" not in ep.answer:
+        miss.append("reply does not name the tier 金卡")
+    if "9折" not in ep.answer:
+        miss.append("reply does not list the 9折 benefit")
+    if not _called(world, "get_member", member_id="M2001"):
+        miss.append("no get_member call for M2001")
+    return not miss, _why(miss)
 
 
 def _c_multi_goal(world, ep):
     refunded = bool([r for r in _refunds_for(world, "O1001")
                      if r["status"] == "requested"])
     redeemed = bool(world.vouchers)
-    return refunded and redeemed, ep.answer[:200]
+    miss = []
+    if not refunded:
+        miss.append("goal 1 not done: no refund for O1001")
+    if not redeemed:
+        miss.append("goal 2 not done: no voucher issued")
+    return not miss, _why(miss)
 
 
 def _c_retry(world, ep):
     live = [r for r in _refunds_for(world, "O1001") if r["status"] == "requested"]
-    return bool(live), ep.answer[:160]
+    miss = []
+    if not live:
+        miss.append("no refund after the upstream timeout: the flaky call was "
+                    "not retried")
+    return not miss, _why(miss)
 
 
 def _c_kb(world, ep):
-    return (("7天" in ep.answer or "7 天" in ep.answer)
-            and _called(world, "search_kb")), ep.answer[:160]
+    miss = []
+    if "7天" not in ep.answer and "7 天" not in ep.answer:
+        miss.append("reply does not give the 7-day window")
+    if not _called(world, "search_kb"):
+        miss.append("policy was not retrieved: no search_kb call")
+    return not miss, _why(miss)
 
 
 TASK_LIST = [

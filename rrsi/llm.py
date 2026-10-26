@@ -340,6 +340,28 @@ def _timeout() -> float:
         return 600.0
 
 
+# ------------------------------------------------------------------- budget
+class BudgetExceeded(RuntimeError):
+    """A local spend limit was reached; nothing was sent for this attempt."""
+
+
+_guard = None
+
+
+def set_guard(fn) -> None:
+    """Install a callable consulted before *every* request attempt.
+
+    It receives a dict describing the request about to be sent and refuses it by
+    raising `BudgetExceeded`. The check sits outside the retry `try`, so a
+    refusal is not swallowed by the endpoint-rotation loop and is not retried:
+    an over-budget run stops at the first refusal rather than spending the rest
+    of its retry allowance. `fn=None` removes the guard, which is the default --
+    nothing about the search changes unless a caller installs one.
+    """
+    global _guard
+    _guard = fn
+
+
 # ------------------------------------------------------------------- generate
 def generate(prompt: str, system: str | None = None, max_retries: int = 6,
              json_only: bool = False, model: str | None = None,
@@ -358,6 +380,12 @@ def generate(prompt: str, system: str | None = None, max_retries: int = 6,
     tries = max(1, max_retries)
     for attempt in range(tries):
         idx = (start + attempt) % max(1, n)
+        if _guard is not None:
+            # Before the request, before the try: a refusal must not be read as
+            # a transport error and retried.
+            _guard({"attempt": attempt, "model": mdl, "system": sys_prompt,
+                    "prompt": prompt, "max_tokens": mt, "backend": backend,
+                    "endpoint": idx})
         try:
             text = call(idx, mdl, sys_prompt, prompt, cache_prefix, mt, temp,
                         json_only)
