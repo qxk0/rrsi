@@ -9,13 +9,13 @@ alongside it (`rrsi/llm.py`, `domains/cs/probe.py`, `domains/cs/policy.py`,
 Run everything offline — no network, no key, no spend:
 
 ```
-python3 tests/test_cs_probe_budget.py    253 checks   (spawns subprocesses; ~40s)
+python3 tests/test_cs_probe_budget.py    254 checks   (spawns subprocesses; ~40s)
 python3 tests/test_llm_backend.py         14
 python3 tests/test_cs_llm_policy.py       35
 python3 tests/test_cs_scenarios.py        26
 python3 tests/test_core.py                 8
                                         ----
-                                         336
+                                         337
 ```
 
 Line numbers are as of the commit this packet was written for; if they drift, the
@@ -218,8 +218,8 @@ So `_call_openai` puts the URL in `last_meta()` (`llm.py:406`), `policy.py` copi
 it into the per-call row, the settle carries it as `evidence[].endpoint`
 (`probe.py:730`), and `Journal.endpoints(exp)` (`probe.py:374`) reads it back. Both
 reports print it, and `_is_loopback` (`probe.py:777`) decides whether to print a
-warning **above** the numbers saying the run was not against a provider and
-nothing in it is a model result. Absent stays absent: the pilot's settlements
+warning **above** the numbers: no provider answered, no bill, and a local model
+cannot be told from a stub by anything in the record. Absent stays absent: the pilot's settlements
 predate the field, so its row reads `unknown` — the truth about a run whose
 address was never written down.
 
@@ -270,7 +270,7 @@ endpoint: exit 3 with a reason, not a traceback).
   `finish.py` only sequences the four documented steps and stops on any non-zero
   exit. Neither can add information that is not already on disk — if the run did
   not record it, they print `unknown`.
-* **The 336 checks are mine.** They prove the properties I thought to assert; they
+* **The 337 checks are mine.** They prove the properties I thought to assert; they
   do not prove the ones I did not think of.
 * **The cap is correct for one process, one host.** §2.3 states the boundary; the
   lock is advisory and a network filesystem is not covered.

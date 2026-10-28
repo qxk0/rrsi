@@ -1585,9 +1585,12 @@ def _run(args) -> int:
         if ledger.endpoints and not args.dry_run:
             print(f"endpoint: {', '.join(ledger.endpoints)}")
             if any(_is_loopback(u) for u in ledger.endpoints):
-                print("  ! that address is on this machine. Whatever answered "
-                      "was not a provider: these numbers are a plumbing test, "
-                      "not a model result, and there is no bill.")
+                print("  ! that address is on this machine: no provider answered "
+                      "and there is no bill. A stub returns a `model` field just "
+                      "like a provider, so the served id does not by itself "
+                      "prove a model was involved -- if you started a real one "
+                      "there (ollama, vllm), these are its answers but still not "
+                      "an invoice.")
         elif not args.dry_run and ledger.calls:
             print("endpoint: not recorded by this run (the settlement predates "
                   "the field), so 'where it went' is unknown")

@@ -196,7 +196,7 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 253 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 254 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the
@@ -509,8 +509,10 @@ have had the same file names and the same digest shape.
 Fixed: `_call_openai` records the URL that answered in `last_meta()`, the settle
 carries it as `evidence[].endpoint`, `Journal.endpoints(exp)` reads it back, and
 both reports print it. `_is_loopback` classifies the host, and a loopback address
-prints a warning **above** the numbers — terminal and markdown alike — saying the
-run was not against a provider and nothing in it is a model result. Absent is kept
+prints a warning **above** the numbers — terminal and markdown alike — saying that
+no provider answered and there is no bill, and that whether a real model was
+involved depends on what the operator started (a stub and a local Ollama return
+the same `model` field; the record cannot tell them apart). Absent is kept
 absent: the pilot's settlements predate the field, so both its rows read
 `unknown`, which is the truth about a run whose address was never written down.
 

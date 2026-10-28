@@ -190,11 +190,20 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
           "test of the plumbing and must not be reported as a model result.")
         A("")
     if local:
+        # Two very different runs share this address range: a stub that answers
+        # with a canned `model` field, and a real model served locally (Ollama,
+        # vLLM, LM Studio). The record cannot tell them apart -- both say
+        # "model: something" and neither has a provider bill -- so the warning
+        # has to state what is certain (no provider, no invoice) and leave the
+        # rest to whoever started the process.
         A(f"> **This run talked to a local address "
-          f"(`{', '.join(map(_short, local))}`), not to a provider.** A stub "
-          "serves a `model` field too, so the served id above proves nothing "
-          "about a deployment, and nothing here is a model result or a bill. "
-          "Re-run against the real endpoint before quoting any of it.")
+          f"(`{', '.join(map(_short, local))}`), so no provider answered and "
+          "there is no bill.** A stub returns a `model` field exactly like a "
+          "provider, so the served id above does not by itself prove a model "
+          "was involved. If you started a real model there (`ollama`, `vllm`, "
+          "`llama.cpp`), these are that model's answers but still not a bill; "
+          "if you did not, nothing here is a model result. Either way, do not "
+          "quote this beside a provider's numbers as if the two cost the same.")
         A("")
     A("| | |")
     A("|---|---|")
@@ -349,8 +358,9 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
       "report's `reserved_usd` inherits its error.")
     A("- The served model is the endpoint's claim about its own id, not proof of "
       "the deployment, its price, or the bill.")
-    A("- " + ("The endpoint is on this machine, so nothing here is a model "
-              "result: see the warning above." if local else
+    A("- " + ("The endpoint is on this machine: no provider answered and there "
+              "is no invoice, whatever the served id says. See the warning "
+              "above." if local else
               "The endpoint is the address that answered, not a guarantee about "
               "who billed: a gateway can forward anywhere."))
     A("")

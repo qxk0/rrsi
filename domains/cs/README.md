@@ -254,7 +254,7 @@ and dollars rather than skipped, a second **process** is refused instead of shar
 the cap, a ledger that shrinks is a fault rather than fresh room, a reservation
 written before the journal stored money is priced rather than counted as $0, an
 uncertain reservation is never printed as confirmed usage, and the amount is capped
-in dollars as well as tokens — by counting HTTP requests on a fake endpoint (253
+in dollars as well as tokens — by counting HTTP requests on a fake endpoint (254
 checks, offline; the lock tests spawn real subprocesses and kill one with SIGKILL).
 It also checks the thing that protects against a false result rather than a false
 number: a run against a loopback address must be labelled as one, both in the
@@ -429,6 +429,42 @@ export RRSI_CS_POLICY=llm
 export RRSI_BACKEND=openai RRSI_BASE_URL=... RRSI_API_KEY=... RRSI_SEARCH_MODEL=...
 python3 rrsi.py --domain cs baseline
 ```
+
+### Pointing it at a real endpoint
+
+Three variables, and `RRSI_SEARCH_MODEL` wins over every configured model id, so
+one export moves the whole probe:
+
+| variable | what it is | if unset |
+|---|---|---|
+| `RRSI_BACKEND` | `openai` (any `/chat/completions`) or `vertex` | auto-detected from the other two |
+| `RRSI_BASE_URL` / `RRSI_API_KEY` | the endpoint and its key. Plural `_URLS` / `_KEYS` are comma-separated and **rotated on failure**, index-matched | — |
+| `RRSI_SEARCH_MODEL` | the model id **the provider** uses | the role's configured id |
+
+```bash
+# a hosted provider (DeepSeek, Qwen, GLM, Kimi, OpenAI, a gateway...)
+export RRSI_BACKEND=openai RRSI_API_KEY=sk-...
+export RRSI_BASE_URL=https://api.deepseek.com/v1
+export RRSI_SEARCH_MODEL=deepseek-chat
+
+# or a model on this machine -- real weights, no bill. The probe will print the
+# loopback warning, because a local stub returns a `model` field too and the
+# record cannot tell them apart; that is a limit of the evidence, not a bug.
+export RRSI_BACKEND=openai RRSI_API_KEY=EMPTY
+export RRSI_BASE_URL=http://127.0.0.1:11434/v1 RRSI_SEARCH_MODEL=qwen2.5:7b
+```
+
+Verify before spending anything — this lists what the endpoint says it serves:
+
+```bash
+python3 -m rrsi.llm --models          # endpoints: [] means unconfigured
+```
+
+`_chat_url` accepts a base with or without `/v1` and does not double the suffix,
+so `https://host`, `https://host/v1` and the full `.../v1/chat/completions` are all
+valid. Then take the two prices off the provider's pricing page — `--price-in`
+and `--price-out` in USD per **1M** tokens, and they must be for the id that
+actually answers, not the one you asked for.
 
 `policy.LLMPolicy` implements the same `act` / `compose` surface via
 `rrsi.llm.generate`, so nothing in `harness/` or `adapter.py` changes. The chain

@@ -1461,8 +1461,8 @@ def test_the_report_says_which_address_answered():
               str(eps))
         check("endpoint: the terminal report prints it",
               bool(eps) and f"endpoint: {eps[0]}" in out, out[-400:])
-        check("endpoint: and says that address is on this machine, so this is "
-              "not a model result", "on this machine" in out, out[-400:])
+        check("endpoint: and says that address is on this machine, so no "
+              "provider answered", "on this machine" in out, out[-400:])
 
         code2, _ = _run_report(["--exp", exp, "--spend-ledger", str(jp),
                                 "--price-in", "0.28", "--price-out", "0.42",
@@ -1473,9 +1473,13 @@ def test_the_report_says_which_address_answered():
               any(ln.startswith("| endpoint |") and "127.0.0.1" in ln
                   for ln in md.splitlines()),
               [ln for ln in md.splitlines() if ln.startswith("| endpoint")])
-        check("endpoint: and warns, above the numbers, that a stub answered",
-              "not to a provider" in md
-              and "nothing here is a model result" in md, md[:400])
+        check("endpoint: and warns, above the numbers, that a local address "
+              "means no provider and no bill",
+              "no provider answered" in md and "there is no bill" in md,
+              md[:400])
+        check("endpoint: while leaving room for a real model served locally -- "
+              "the record cannot tell an ollama server from a stub",
+              "if you did not, nothing here is a model result" in md, md[:500])
         check("endpoint: the served id is still reported -- the warning does not "
               "suppress the observation",
               "| served model | `stub-model` |" in md,
