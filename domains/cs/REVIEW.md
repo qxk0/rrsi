@@ -11,11 +11,11 @@ Run everything offline — no network, no key, no spend:
 ```
 python3 tests/test_cs_probe_budget.py    265 checks   (spawns subprocesses; ~40s)
 python3 tests/test_llm_backend.py         14
-python3 tests/test_cs_llm_policy.py       35
-python3 tests/test_cs_scenarios.py        26
+python3 tests/test_cs_llm_policy.py       37
+python3 tests/test_cs_scenarios.py        27
 python3 tests/test_core.py                 8
                                         ----
-                                         348
+                                         351
 ```
 
 Line numbers are as of the commit this packet was written for; if they drift, the
@@ -47,7 +47,7 @@ spending. Each one is now a named state:
 | `tampered` | the chain does not verify at some line | refuse to start |
 | `corrupt` | an unreadable line that is not the tail and is not sealed | refuse to start |
 
-"Refuse to start" is `exit 3` with nothing spent (`probe.py:1178`). A corrupt
+"Refuse to start" is `exit 3` with nothing spent (`probe.py:1187`). A corrupt
 ledger raises `LedgerCorrupt`, which lives in `policy.py` rather than `probe.py`
 on purpose: `PolicyError` wrapping would have turned it into "the policy raised",
 i.e. an endpoint problem to be retried on the next ticket.
@@ -63,12 +63,12 @@ C_reserve = ( T_in,est · P_in + T_out,max · P_out ) / 10^6
 
 | what | where |
 |---|---|
-| the formula, as code | `probe.py:669` (`price()`) |
-| checked before the request, after the other two caps | `probe.py:674` (`guard`), money at `:692` |
-| reserve record stores the dollar figure, not the tokens | `probe.py:701` |
+| the formula, as code | `probe.py:674` (`price()`) |
+| checked before the request, after the other two caps | `probe.py:679` (`guard`), money at `:698` |
+| reserve record stores the dollar figure, not the tokens | `probe.py:707` |
 | restored from the journal, never recomputed from tokens | `probe.py:599` (`_apply`) |
-| no price ⇒ exit 3 before anything loads | `probe.py:1036` |
-| price without a cap ⇒ "prices the run, does not limit it" | `probe.py:1044` |
+| no price ⇒ exit 3 before anything loads | `probe.py:1041` |
+| price without a cap ⇒ "prices the run, does not limit it" | `probe.py:1049` |
 
 ### 2.1 A reservation that predates the money field is not free
 
@@ -116,7 +116,7 @@ same total and both conclude the whole cap is theirs. So:
 * **One writer, enforced by the OS.** `_ProcLock` (`probe.py:426`) takes a
   non-blocking exclusive `msvcrt.locking` / `fcntl.flock` on byte 0 of the
   journal's `.lock` sidecar for the whole process lifetime; a second probe exits 3
-  before it can spend (`probe.py:1017`). The two primitives are separate functions
+  before it can spend (`probe.py:1022`). The two primitives are separate functions
   (`probe.py:405`, `:416`) so the branch that ran can be named.
 * **The honest limit.** Correct for exactly one process on one host. The lock is
   advisory — a program that does not use this code will not respect it — and
@@ -155,19 +155,19 @@ Test: `a_torn_tail_that_appears_mid_run_is_sealed_once`.
 ### 2.5 Reserve and settle are traceable per request
 
 Every request gets `req = token_hex(4)`, written on the reserve record *before*
-the request leaves the process (`probe.py:700`), and carried into `llm.py` as a
-correlation handle (`llm.py:114`). `charge()` (`probe.py:721`) writes one settle
+the request leaves the process (`probe.py:705`), and carried into `llm.py` as a
+correlation handle (`llm.py:114`). `charge()` (`probe.py:726`) writes one settle
 record per call, keyed by `req`. Detectable rather than invisible: a settlement
 for a request that was never reserved (`dangling`), two settlements for one
 request (`duplicate`), and reservations that never settled — reported as
 `N reservation(s) with no usage returned`, charged at the worst case against the
-cap and explicitly **not** counted as usage (`probe.py:1513`).
+cap and explicitly **not** counted as usage (`probe.py:1534`).
 
 ### 2.6 The report names the kind of number it is printing
 
 `est` is what the guard charged. That is the right thing to charge and the wrong
 thing to call usage, so the spend block carries four named lines
-(`probe.py:1441`):
+(`probe.py:1458`):
 
 ```
 spent by this experiment: 3 calls (2 confirmed, 1 uncertain -- 1 of them from an unreadable line), est 2,811
@@ -187,9 +187,9 @@ Test: `the_report_never_calls_an_uncertain_reservation_confirmed_spend`.
 | cleared before every call (no inheritance) | `llm.py:509-511` |
 | accessors, incl. the request-id handle | `llm.py:114`, `:119`, `:138` |
 | carried into the trial file | `policy.py` (`spent["calls_log"]`) |
-| carried onto the journal's settle line | `probe.py:730` |
+| carried onto the journal's settle line | `probe.py:735` |
 | read back on resume | `probe.py:348` (`Journal.models`) |
-| printed with the mismatch warning | `probe.py:1562` |
+| printed with the mismatch warning | `probe.py:1583` |
 
 The row is `{requested, served, id, endpoint, finish, fp, usage_raw}`. Four
 properties are tested rather than assumed:
@@ -216,8 +216,8 @@ shared a file name and a digest shape.
 
 So `_call_openai` puts the URL in `last_meta()` (`llm.py:406`), `policy.py` copies
 it into the per-call row, the settle carries it as `evidence[].endpoint`
-(`probe.py:730`), and `Journal.endpoints(exp)` (`probe.py:374`) reads it back. Both
-reports print it, and `_is_loopback` (`probe.py:777`) decides whether to print a
+(`probe.py:735`), and `Journal.endpoints(exp)` (`probe.py:374`) reads it back. Both
+reports print it, and `_is_loopback` (`probe.py:782`) decides whether to print a
 warning **above** the numbers: no provider answered, no bill, and a local model
 cannot be told from a stub by anything in the record. Absent stays absent: the pilot's settlements
 predate the field, so its row reads `unknown` — the truth about a run whose
@@ -259,13 +259,16 @@ endpoint: exit 3 with a reason, not a traceback).
 
 ## 5. What this packet does **not** establish
 
-* **One paired run against a real model has happened, and it does not support the
-  claim.** `89d4b4`, `deepseek-flash`, 10 tickets, `k=1`, both arms: `H_0 0.20 →
-  H_evo 0.30`, `+0.10` — one ticket, inside the noise of `n=10`. Eight of the ten
-  tickets fail identically in both arms and two fail at `steps=0`, so the model
-  answered without calling a tool and bypassed every evolvable seam. The run is
-  evidence that the plumbing survives a paid endpoint; it is **not** evidence
-  that self-evolution helps a real model, and it cannot be read as such.
+* **Two paired runs against a real model have happened, and neither supports a
+  general claim.** `89d4b4` (ten hand-written, `deepseek-flash`, `k=1`): `H_0
+  0.40 → H_evo 0.60`, `+0.20`. `8cb8cb` (a nine-ticket forced split whose answers
+  exist only in the backend): `0.67 → 1.00`, `+0.33`. Both are one-to-three-ticket
+  moves at `n≤10`, on one model, one day. The first attempt at the ten produced
+  `+0.10` and was measuring a broken environment (F19 in `AUDIT.md`): the harness
+  prompt had replaced the only text carrying the customer's ids while telling the
+  model to ask for them. That is the run's real lesson — the score was too small
+  to be interesting and the *reason* was a defect the paired design could not see,
+  because both arms lost the same points.
 * **Nothing here supports a significance claim.** `n=10`, `k=1`, one model, one
   day. No confidence interval is computed because none would be meaningful at
   this sample size; a one-ticket difference moves `S` by 0.1.
@@ -275,7 +278,7 @@ endpoint: exit 3 with a reason, not a traceback).
   `finish.py` only sequences the four documented steps and stops on any non-zero
   exit. Neither can add information that is not already on disk — if the run did
   not record it, they print `unknown`.
-* **The 348 checks are mine.** They prove the properties I thought to assert; they
+* **The 351 checks are mine.** They prove the properties I thought to assert; they
   do not prove the ones I did not think of.
 * **The cap is correct for one process, one host.** §2.3 states the boundary; the
   lock is advisory and a network filesystem is not covered.
@@ -299,11 +302,11 @@ endpoint: exit 3 with a reason, not a traceback).
 | reads the journal with the ledger's own reader | `report.py:60` (`_records`) |
 | picks an experiment, and refuses to invent one | `report.py:79` (`pick`) |
 | recomputes the money claims standalone | `report.py:104` (`money`) |
-| a ticket with no trial file is printed as `not measured` | `report.py:226` |
-| the endpoint row and the loopback banner | `report.py:136` (`build`), `_short` at `:131` |
+| a ticket with no trial file is printed as `not measured` | `report.py:253` |
+| the endpoint row and the loopback banner | `report.py:153` (`build`), `_short` at `:131` |
 | reads the experiment digest out of the probe's output | `finish.py:75` (`_digest_from`) |
-| the refusals, before any subprocess exists | `finish.py:111` |
-| stops on the first non-zero exit, and says which step | `finish.py:179` |
+| the refusals, before any subprocess exists | `finish.py:115` |
+| stops on the first non-zero exit, and says which step | `finish.py:198` |
 
 Neither file can add information that is not on disk: `report.py` opens the
 journal for reading only (sealing a torn tail stays in `probe.py`, under the lock),

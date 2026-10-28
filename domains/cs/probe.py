@@ -976,7 +976,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--set", default="legacy",
-                    choices=["legacy", "dev", "val", "test", "ood"],
+                    choices=["legacy", "dev", "val", "test", "ood", "forced"],
                     help="legacy = the ten hand-written tickets (default)")
     ap.add_argument("--limit", type=int, default=0,
                     help="cap the ticket count, balanced across families")
@@ -1082,7 +1082,11 @@ def _run(args) -> int:
 
     ids = {"legacy": domain.evolve_ids, "dev": domain.evolve_ids,
            "val": domain.val_ids, "test": domain.heldout_ids,
-           "ood": domain.ood_ids}[args.set]()
+           "ood": domain.ood_ids,
+           # The forced split: tickets whose answer is only in the backend, so a
+           # model that answers from the prompt fails by construction. Kept out
+           # of dev/val/test so no earlier number moves.
+           "forced": lambda: list(S.IDS["forced"])}[args.set]()
     if args.tickets:
         if args.limit:
             sys.exit("--tickets and --limit are different ways to choose the "

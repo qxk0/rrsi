@@ -11,7 +11,7 @@ fixed and pinned by tests. Nothing here required an API call: the whole audit
 runs against a fake `/chat/completions` endpoint.
 
 ```bash
-python3 tests/test_cs_llm_policy.py     # 35 checks, no key, no network
+python3 tests/test_cs_llm_policy.py     # 37 checks, no key, no network
 python3 domains/cs/cost_probe.py        # what a run would cost, measured
 ```
 
@@ -520,6 +520,37 @@ Evidence: `test_the_report_says_which_address_answered` — a probe run against 
 loopback stub, then `report.py`: the endpoint row names `127.0.0.1:<port>`, the
 warning banner is above the table, and the served id is still printed (a warning
 that suppressed the observation would be its own kind of lie).
+
+### F19 — the harness prompt declared the customer's identity away
+
+Found by reading the replies of the first paid run, not by reading the code.
+
+`LLMPolicy.act` chose its system message with `system or self._system(tools)`.
+`_system` was the only place `customer_id` and `member_id` appeared. So the
+moment the harness passed its own prose — which is exactly what the `prompt`
+component of the scaffold does — that text was replaced, and the model was left
+with a session it could not see, next to a rule in the same prompt saying
+"不确定订单号、会员号等必要参数时，先向用户询问，不要猜测". The model did as it was
+told: it asked the customer for a member id it had already been issued, the
+simulated customer had no answer queued, and the ticket died at `steps=0`.
+
+The failure is invisible from the score alone, which is why it survived a full
+test suite: **both arms lose the same points**, so the paired difference looks
+like a small effect (+0.10) rather than a broken environment. It also made the
+first ten-ticket run understate everything.
+
+Fixed in the frozen policy, not in the evolvable file: `_facing()` always appends
+the session (and the sentence "an id in it is already known, so never ask the
+user for one") to whatever prose the harness sends. A fix in `harness/` would
+have had to be re-evolved into two new commits, and would have changed one arm
+differently from the other; the identity is environment, not policy.
+
+Evidence: `test_system_prompt_carries_the_action_protocol` now asserts on the
+request the model actually received — the session ids are present and the
+never-ask instruction is present — because the bug was in what got *sent*.
+Measured effect on the paid runs: the ten hand-written tickets moved from
+0.20/0.30 to 0.40/0.60 (`+0.10` → `+0.20`), and the new forced split separates
+the arms at all (0.67 → 1.00) where before the fix it tied at 0.33.
 
 ### A probe must not delete the thing it is measuring from
 

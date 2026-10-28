@@ -216,6 +216,30 @@ class LLMPolicy:
         convo.append("Next action:")
         return "\n".join(convo)
 
+    def _facing(self, system: str | None, tools: list) -> str:
+        """The system message, with the session always present.
+
+        The harness may pass its own prose -- that is the `prompt` component it
+        evolves -- but it cannot be allowed to declare the customer's identity
+        away. It used to: `act` sent `system or self._system(tools)`, so an
+        H_0/H_evo prompt replaced the only place `member_id` appeared, while
+        that same prompt said "ask the user for a missing member id". The model
+        then asked for an id it had been given, which is a defect in the
+        environment, not in the agent -- and one that hits both arms identically,
+        so no score could ever reveal it.
+        """
+        body = system or (
+            "You are a customer-service agent. You have exactly these tools:\n"
+            + "\n".join(f"- {t['name']}({', '.join(t['required'])}): {t['desc']}"
+                        for t in tools))
+        return (body
+                + f"\n\nSession: {json.dumps(self.session, ensure_ascii=False)}"
+                "\nThe session is authoritative: an id in it is already known, "
+                "so never ask the user for one."
+                "\n\nReply with exactly one JSON object and nothing else:\n"
+                '{"tool": "<name>", "args": {...}}   to call a tool\n'
+                '{"final": "<reply to the user>"}     to answer the user')
+
     def act(self, text: str, observations: list, tools: list | None = None,
             system: str | None = None) -> dict:
         from rrsi import llm
@@ -225,7 +249,7 @@ class LLMPolicy:
             # list), so automatic prefix caching works without cache_prefix --
             # passing both would duplicate the text in the request.
             raw = llm.generate(self._prompt(text, observations),
-                               system=system or self._system(tools or []),
+                               system=self._facing(system, tools or []),
                                json_only=True, model=self.model,
                                temperature=0.0, max_retries=self.retries,
                                max_tokens=self.max_tokens)

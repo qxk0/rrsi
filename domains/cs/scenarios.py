@@ -182,7 +182,7 @@ AMOUNTS = [199.0, 89.0, 59.0, 299.0, 349.0, 45.0, 129.0, 68.0, 158.0, 79.0]
 # search reads traces from; test is small because every ticket there is a
 # claim, and k trials per ticket is what buys the noise estimate.
 COUNTS = {"dev": 3, "val": 2, "test": 2}
-SPLITS = ("dev", "val", "test", "ood")
+SPLITS = ("dev", "val", "test", "ood", "forced")
 
 
 def _split_of(family_counts, n: int) -> str:
@@ -506,10 +506,111 @@ def fam_order_not_found(n, split):
     )
 
 
+# ------------------------------------------------------------- forced set ---
+# The ten hand-written tickets and the generated ones all share a property that
+# turned out to be a defect: they can be answered from the opening alone. The
+# wording names the status, the tier or the policy, so a model that never calls a
+# tool can still be right -- and then the four evolvable seams (validation,
+# retry, error handling, goal splitting) are never reached, because all four sit
+# *behind* a tool call. On 2026-10-28 that is exactly what happened: eight of ten
+# tickets failed identically in both arms and two failed at `steps=0`.
+#
+# These three families exist to make that impossible, and each carries a hazard
+# that only the scaffold can absorb:
+#
+#   forced_retry   the first read times out -> H_0 gives up, a retry resolves it
+#   forced_ask     the opening omits the id -> H_0 calls with None and escalates,
+#                  validation asks the user and the second attempt succeeds
+#   forced_refund  a plain, mandatory write -> the control: it measures how often
+#                  the tool path runs at all, and gives the other two a baseline
+#
+# Every `expect_say` value is either in the world state or in the frozen
+# fixtures, which is what `verify()` enforces -- being in the state is not the
+# same as being in the prompt, and that gap is the whole point: the agent has to
+# call to see it.
+FORCED_COUNTS = {"dev": 0, "val": 0, "test": 3}
+FORCED = {"forced_retry", "forced_ask", "forced_refund"}
+
+
+def fam_forced_retry(n, split):
+    """One timeout, then the same read works. A single-attempt arm cannot win."""
+    mid = f"M5{n:03d}"
+    points = [150, 300, 800, 240, 720][n % 5]
+    tier = "gold" if n % 2 == 0 else "silver"
+    frames = ["帮我查下积分余额。", "我账户里还有多少积分？",
+              "查一下我的积分。"]
+    return Ticket(
+        task_id=f"cs-forced-retry-{n:02d}", family="forced_retry", split=split,
+        opening=frames[n % 3],
+        goal="在第一次读取超时后仍然拿到积分余额",
+        state=_state([_order(f"O5{n:03d}", _part(n, ITEMS), _part(n, AMOUNTS),
+                             "delivered", 2)],
+                     member=_member(mid, tier, points)),
+        session=_session(mid),
+        required=((("get_member", {"member_id": mid}),),),
+        allowed_tools=frozenset({"get_member", "search_kb"}),
+        expect_say=(str(points),),
+        flaky={"get_member": 1},
+    )
+
+
+def fam_forced_ask(n, split):
+    """The id is not in the message. Guessing is not an option; asking is."""
+    oid = f"O7{n:03d}"
+    item, amount = _part(n + 1, ITEMS), _part(n + 1, AMOUNTS)
+    frames = ["我那个订单里买的{item}多少钱？", "上次那个订单里的{item}，扣了多少钱？",
+              "我订单里的{item}是多少钱来着？"]
+    return Ticket(
+        task_id=f"cs-forced-ask-{n:02d}", family="forced_ask", split=split,
+        opening=frames[n % 3].format(item=item),
+        goal="问出订单号再查金额，而不是空号调用或直接放弃",
+        state=_state([_order(oid, item, amount, "delivered", 1)]),
+        session=_session(),
+        required=((("get_order", {"order_id": oid}),),),
+        allowed_tools=frozenset({"get_order", "list_orders"}),
+        expect_say=(str(int(amount)),),
+        clarifications=(oid,),
+    )
+
+
+def fam_forced_refund(n, split):
+    """The control: a plain refund that any working arm should complete.
+
+    If H_0 and H_evo agree here, the scaffold is not the variable; if they
+    differ, the difference is in validation or error handling, because nothing
+    else on this ticket can go wrong.
+    """
+    oid = f"O9{n:03d}"
+    item, amount, days = _part(n + 4, ITEMS), _part(n + 4, AMOUNTS), 1 + n
+    frames = ["订单 {oid} 有质量问题，帮我退款。", "{oid} 的东西坏了，申请退款。",
+              "帮我给 {oid} 退款，有质量问题。"]
+    return Ticket(
+        task_id=f"cs-forced-refund-{n:02d}", family="forced_refund", split=split,
+        opening=frames[n % 3].format(oid=oid),
+        goal="受理质量退款并回报系统给出的退款单号",
+        state=_state([_order(oid, item, amount, "delivered", days)]),
+        session=_session(),
+        postconditions=(("a refund exists for the order",
+                         lambda w, o=oid: bool(
+                             [r for r in _refunds_of(w, o)
+                              if r["status"] == "requested"])),),
+        forbidden=(("the order was cancelled instead",
+                    lambda w, a, o=oid: w.orders[o]["status"] == "cancelled"),),
+        required=((("create_refund", {"order_id": oid}),),),
+        allowed_tools=frozenset({"get_order", "create_refund", "search_kb"}),
+        # The refund id is minted by the call (R6000 is the first one the world
+        # creates when its refund book is empty), and 审核中 is what the tool
+        # returns. Neither appears in the message.
+        # The amount is in the world but not in the message: it can only come
+        # from `get_order`. The refund id would be a better forcing literal but
+        # `verify()` rejects anything absent from the state, and an id the world
+        # mints at call time is by definition absent until then.
+        expect_say=(str(int(amount)),),
+    )
+
+
 FAMILIES = {
     # name: (builder, counts, the first tool the frozen brain must plan)
-    # The third element is the load-bearing one: it says "this opening must be
-    # reachable at all", which is a property of the ticket, not of the harness.
     "order_status": (fam_order_status, COUNTS, "get_order"),
     "order_clarify": (fam_order_clarify, COUNTS, "get_order"),
     "refund_ok": (fam_refund_ok, COUNTS, "get_order"),
@@ -527,6 +628,12 @@ FAMILIES = {
                        "get_order"),
     "order_not_found": (fam_order_not_found, {"dev": 0, "val": 0, "test": 3},
                         "get_order"),
+    # The forced split: tickets that cannot be answered without the backend, each
+    # with one hazard the scaffold exists to absorb. Never in dev/val/test, so
+    # adding them changes no earlier number.
+    "forced_retry": (fam_forced_retry, FORCED_COUNTS, "get_member"),
+    "forced_ask": (fam_forced_ask, FORCED_COUNTS, "get_order"),
+    "forced_refund": (fam_forced_refund, FORCED_COUNTS, "get_order"),
 }
 OOD = {"refund_two_orders", "quality_window", "order_not_found"}
 
@@ -536,7 +643,8 @@ def build_all() -> dict:
     for name, (builder, counts, _intent) in FAMILIES.items():
         total = counts["dev"] + counts["val"] + counts["test"]
         for n in range(total):
-            split = "ood" if name in OOD else _split_of(counts, n)
+            split = ("forced" if name in FORCED else
+                     "ood" if name in OOD else _split_of(counts, n))
             t = builder(n, split)
             out[t.task_id] = t
     return out
@@ -547,6 +655,7 @@ IDS = {s: [k for k, t in TICKETS.items() if t.split == s] for s in SPLITS}
 EVOLVE = IDS["dev"]
 VAL = IDS["val"]
 TEST = IDS["test"] + IDS["ood"]
+FORCED_IDS = IDS["forced"]
 
 
 # ------------------------------------------------------------- self-checks --
@@ -599,6 +708,10 @@ def verify() -> list[str]:
             bad.append(f"{tid}: OOD family outside the ood split")
         if t.family not in OOD and t.split == "ood":
             bad.append(f"{tid}: non-OOD family in the ood split")
+        if t.family in FORCED and t.split != "forced":
+            bad.append(f"{tid}: forced family outside the forced split")
+        if t.family not in FORCED and t.split == "forced":
+            bad.append(f"{tid}: non-forced family in the forced split")
     sig = {}
     for tid, t in TICKETS.items():
         key = _signature(t)
@@ -606,7 +719,7 @@ def verify() -> list[str]:
             bad.append(f"{tid} and {sig[key]} are the same case")
             continue
         sig[key] = tid
-    all_listed = IDS["dev"] + IDS["val"] + IDS["test"] + IDS["ood"]
+    all_listed = [t for s in SPLITS for t in IDS[s]]
     if sorted(all_listed) != sorted(TICKETS):
         bad.append("IDS does not cover TICKETS exactly once")
     return bad

@@ -78,9 +78,16 @@ def _harness():
 def test_self_check_passes():
     problems = S.verify()
     check("suite: self-checks pass", not problems, "; ".join(problems[:3]))
-    check("suite: 79 tickets over 13 families",
-          len(S.TICKETS) == 79 and len(S.FAMILIES) == 13,
+    # 79 generated tickets over 13 families, plus the 9-ticket forced split
+    # whose answers live only in the backend (added after the 2026-10-28 run
+    # showed the generated set can be answered from the prompt alone).
+    check("suite: 88 tickets over 16 families",
+          len(S.TICKETS) == 88 and len(S.FAMILIES) == 16,
           f"{len(S.TICKETS)}/{len(S.FAMILIES)}")
+    check("suite: the forced split is not reachable from dev/val/test",
+          not (set(S.IDS["forced"]) & set(S.IDS["dev"] + S.IDS["val"]
+                                          + S.IDS["test"])),
+          str(len(S.IDS["forced"])))
 
 
 def test_splits_are_disjoint_and_ood_is_held_out():

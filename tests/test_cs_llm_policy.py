@@ -49,7 +49,12 @@ _LLM_ENV = ("RRSI_BACKEND", "RRSI_SEARCH_MODEL", "RRSI_BASE_URL", "RRSI_BASE_URL
             "RRSI_API_KEY", "RRSI_API_KEYS", "RRSI_VERTEX_PROJECTS",
             "RRSI_VERTEX_REGION", "RRSI_MAX_TOKENS", "RRSI_TEMPERATURE",
             "RRSI_TIMEOUT", "RRSI_RESPONSE_FORMAT", "RRSI_RETRY_BACKOFF",
-            "RRSI_TOKEN_FIELD", "RRSI_CS_POLICY", "RRSI_CS_MODEL")
+            "RRSI_TOKEN_FIELD", "RRSI_CS_POLICY", "RRSI_CS_MODEL",
+            # The action budget and the retry count change the ceilings every
+            # guard assertion is written against. A suite that inherits them
+            # from the operator's shell passes on one machine and fails on the
+            # next -- the tests own their environment or they mean nothing.
+            "RRSI_CS_MAX_TOKENS", "RRSI_CS_RETRIES", "RRSI_CS_TASKSET")
 
 FAILED = []
 
@@ -131,9 +136,18 @@ def _harness():
 
 # --------------------------------------------------------------------------- #
 def test_system_prompt_carries_the_action_protocol():
-    """The harness owns the system prompt, and the policy only falls back to its
-    own when none is given. If the protocol is not in the harness's prompt, a
-    real model is asked for "a JSON object" without being told which keys."""
+    """The harness owns the system prompt, but not the customer's identity.
+
+    Two separate things must survive into the request. The first is the action
+    protocol: if it is not there, a real model is asked for "a JSON object"
+    without being told which keys. The second is the session, and that one was
+    missing: `act` used `system or self._system(tools)`, so any harness prompt
+    replaced the only text that names `customer_id` and `member_id` -- while the
+    same prompt told the model to *ask the user* for a missing id. On 2026-10-28
+    the model did exactly that, and asked for ids it had already been given.
+    Both arms lost the same points, so no score could reveal it; only reading
+    the replies did.
+    """
     calls = [{"tool": "get_order", "args": {"order_id": "O1001"}},
              {"final": "订单 O1001 已签收。"}]
     with serving([(200, _msg(json.dumps(c))) for c in calls]) as srv, \
@@ -151,6 +165,13 @@ def test_system_prompt_carries_the_action_protocol():
               all(t["name"] in sysmsg for t in world.schema()))
         check("protocol: the tool list is filled in, no {tools} left",
               "{tools}" not in sysmsg)
+        # The identity half. Asserted on the request the model actually received,
+        # not on the function that builds it: the bug was in what got sent.
+        check("session: the harness prompt does not erase the customer's ids",
+              T.SESSION["member_id"] in sysmsg and T.SESSION["customer_id"] in sysmsg,
+              sysmsg[-120:].replace("\n", " "))
+        check("session: and the model is told not to ask for an id it has",
+              "never ask the user" in sysmsg, sysmsg[-80:].replace("\n", " "))
         check("chain: the episode produced a reply", bool(ep.answer), ep.answer[:60])
 
 
@@ -298,10 +319,17 @@ def test_a_reply_without_a_call_cannot_pass():
     check("grader: the probe really made no call", calls == 0, str(calls))
 
 
+_AT_IMPORT = frozenset(k for k in os.environ if k.startswith("RRSI_"))
+
+
 def test_no_network_was_needed():
-    """Belt and braces: the whole file must run with no key configured."""
-    check("offline: no RRSI_API_KEY in the environment after the tests",
-          not [k for k in os.environ if k.startswith("RRSI_")])
+    """Belt and braces: the whole file must run without *needing* a key.
+
+    Asserted against the set present at import, so a developer who exported a
+    .env to run the paid path is not punished by the offline guard.
+    """
+    check("offline: the tests introduced no RRSI_* variable",
+          frozenset(k for k in os.environ if k.startswith("RRSI_")) <= _AT_IMPORT)
 
 
 def main() -> int:

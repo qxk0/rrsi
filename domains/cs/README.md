@@ -327,43 +327,64 @@ it never had.
 
 ### Where this stands
 
-**One paired run against a real model has happened.** `experiment 89d4b4`,
-2026-10-28, `deepseek-flash` at `api.deepseek.com` (requested and served agree),
-ten tickets, `k=1`, both arms, 10/10 measured:
+**Two paired runs against a real model have happened**, both on 2026-10-28 with
+`deepseek-flash` at `api.deepseek.com` (requested and served agree), both arms,
+`k=1`, all tickets measured:
 
 ```
-H_0   0.20   (cs-order-status, cs-kb-policy)
-H_evo 0.30   (+ cs-refund-happy)
-gain  +0.10  -- one ticket, i.e. inside the noise of n=10
-excluding the pilot ticket: n=9, 0.11 -> 0.22, +0.11
+                        H_0    H_evo   gain
+ten hand-written (89d4b4) 0.40   0.60   +0.20   (n=10; n=9 without the pilot: 0.33 -> 0.56)
+forced split    (8cb8cb)  0.67   1.00   +0.33   (n=9)
 ```
 
-**The informative part is not the gain, it is why it is so small.** Eight of the
-ten tickets fail in both arms with *identical* reasons, and two of them
-(`cs-order-clarify`, `cs-member-benefits`) fail at `steps=0`: the model answered
-without calling a single tool. All four evolvable seams — validation, retry,
-error handling, goal splitting — sit *behind* a tool call, so a model that
-answers from the prompt bypasses the entire harness and both arms behave
-identically. The one ticket that improved is the one where the model did call
-tools: `cs-refund-happy` went from 1 step (fail) to 3 steps (pass).
+The `forced` split is nine tickets whose answers exist only in the backend, each
+with one hazard a scaffold exists to absorb: a read that times out once, a
+message that omits the order id, and a plain refund as the control. They live in
+their own split, so no earlier number moved when they were added.
 
-So this run does **not** say the harness is useless. It says the ten hand-written
-tickets, against this model, do not reach the mechanism being measured. The
-scripted brain on the same tickets goes 0.40 → 1.00, and the entire difference is
-"a script always calls a tool".
+**The first run produced +0.10 and that number was wrong for a reason worth
+recording.** Eight of ten tickets failed identically in both arms and two failed
+at `steps=0`: the model answered without calling a tool. The cause was not the
+model. `LLMPolicy.act` sent `system or self._system(tools)` — so the harness's
+own prompt *replaced* the only place `member_id` and `customer_id` appeared,
+while that same prompt said "ask the user for a missing member id". The model
+obligingly asked for an id it had already been given. Both arms lost the same
+points, so no score could have revealed it; the replies did. `_facing()` now
+appends the session to whatever prose the harness sends, which is a fix to the
+*frozen* side and therefore applies to both arms equally.
 
-Cost, and the four claims kept apart: `confirmed` 55 calls (`in 21,427 / out
-7,198`, of which 10,496 input tokens were cache hits), `uncertain` 2 (authorised,
-never settled — the provider's own request count says they were served),
-`reserved_usd` $0.0600, `settled_estimated` $0.007533 (miss rate on all input) and
-`settled_with_cache` $0.005990. The invoice — **¥0.05 CNY, 65 requests, 33,829
-tokens** — converts to $0.00704 at 7.10 and lands **inside** that bracket, which
-is what settles the cache question: the discount is real, and a cost model that
-ignores it overstates by about 20%.
+With the identity restored, both arms rise and the gap widens: 0.20/0.30 → 0.40/
+0.60 on the same ten tickets. The pre-fix trials are kept under
+`runs/cs/jobs/_prefix-sessionbug_*` and are **not** what the reports above
+summarise — they are the evidence for the finding, not the result.
 
-Token reconciliation: the journal accounts for 30,913 tokens over 61 settled
-calls, plus 1,466 from two diagnostic calls made outside it, leaving ≈1,450
-tokens — the two un-settled calls, which the page therefore proves were served.
+What this still does **not** establish: that self-evolution helps in general.
+`+0.20` on ten tickets and `+0.33` on nine is two one-to-three-ticket moves
+(`n` is small enough that one ticket is worth 0.1), on one model, one day, with
+`k=1`. The honest claims are narrower and more useful: the scaffold's retry and
+validation seams are what produce the difference, and the forced split shows the
+difference appears only when the tickets force the tool path.
+
+Money, four claims kept apart, per experiment:
+
+| | `89d4b4` (ten) | `8cb8cb` (forced) |
+|---|---|---|
+| `confirmed` | 107 calls, in 47,348 / out 14,990 | 75 calls, in 33,548 / out 7,492 |
+| `uncertain` | 2 (authorised, never settled) | 0 |
+| `settled_estimated` (miss rate) | $0.0161 | $0.009527 |
+| `settled_with_cache` ($0.003/M hits) | $0.0123 | $0.006818 |
+
+Both figures include the spend of a pre-fix attempt under the same digest (55 and
+30 calls respectively), because the digest does not cover the environment. Each
+report states that difference on its own line rather than folding it into a
+per-ticket average.
+
+The first invoice read — **¥0.05 CNY, 65 requests, 33,829 tokens** — covers only
+the runs before the environment fix. It converts to $0.00704 at 7.10 and landed
+inside the bracket [$0.005990, $0.007533], which is what settles the cache
+question: the discount is real, and a model that ignores it overstates by ~20%.
+The two later runs need a fresh page read; until then their `provider_billed_usd`
+is `unknown` and no cost figure above is an invoice.
 
 The earlier pilot (`9eae5b`, `cs-order-status`, 4 requests) is inside the same
 journal and is named `[pilot]` by every report that includes it. Its settlements
