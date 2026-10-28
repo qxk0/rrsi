@@ -259,11 +259,16 @@ endpoint: exit 3 with a reason, not a traceback).
 
 ## 5. What this packet does **not** establish
 
-* **No paired run against a real model has happened.** The journal holds one paid
-  pilot — `cs-order-status`, both arms, 4 requests, `in 1550 / out 235 / cache 640
-  / reasoning 100`. There is no 10-ticket result in this repository, and the
-  scripted dry run (`H_0 → H_evo` on the ten tickets) is explicitly labelled "NOT
-  model results" by the probe itself.
+* **One paired run against a real model has happened, and it does not support the
+  claim.** `89d4b4`, `deepseek-flash`, 10 tickets, `k=1`, both arms: `H_0 0.20 →
+  H_evo 0.30`, `+0.10` — one ticket, inside the noise of `n=10`. Eight of the ten
+  tickets fail identically in both arms and two fail at `steps=0`, so the model
+  answered without calling a tool and bypassed every evolvable seam. The run is
+  evidence that the plumbing survives a paid endpoint; it is **not** evidence
+  that self-evolution helps a real model, and it cannot be read as such.
+* **Nothing here supports a significance claim.** `n=10`, `k=1`, one model, one
+  day. No confidence interval is computed because none would be meaningful at
+  this sample size; a one-ticket difference moves `S` by 0.1.
 * **`report.py` and `finish.py` are convenience over the same files, not a second
   implementation.** `report.py` re-derives its numbers from `runs/cs/jobs/` and the
   journal and never writes to it (sealing is `probe.py`'s job, under the lock);

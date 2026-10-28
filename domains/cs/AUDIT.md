@@ -545,11 +545,13 @@ trial files and the spend journal.
   deterministic, so `k` buys no variance information.
 * Whether the evolved `H_4` helps a real model. That is the one number worth
   paying for, and it is a 2×2 matrix, not a ten-round run. `probe.py` measures
-  exactly that cell, paired, under a hard cap. It has run to completion with a
-  scripted brain, and once against a paid endpoint as a one-ticket pilot
-  (`cs-order-status`, both arms, 4 requests, `in 1550 / out 235 / cache 640 /
-  reasoning 100`). That pilot is a smoke test and a pilot sample, not a result;
-  the ten-ticket paid run has not happened, so the guard is still proven by test
-  rather than by surviving a real 429 storm. The first paid run
-  should be treated as a smoke test of the *plumbing* — if both arms tie, the
-  useful output is the failure traces, not the score.
+  exactly that cell, paired, under a hard cap. It has now run three ways: with a
+  scripted brain, once as a one-ticket pilot, and once as a ten-ticket paired run
+  against `deepseek-flash` (`89d4b4`, 2026-10-28, `H_0 0.20 → H_evo 0.30`). That
+  last run answers the plumbing question and **not** the effect question: eight of
+  ten tickets failed identically in both arms and two failed at `steps=0`, i.e.
+  the model never called a tool, so the four evolvable seams were never reached.
+  The honest reading is that the tickets, against this model, do not probe the
+  mechanism. A next run needs tickets whose answer is only obtainable through the
+  backend, or a model that reliably calls tools — not a larger `k` on these.
+  The guard is still proven by test rather than by surviving a real 429 storm.
