@@ -9,13 +9,13 @@ alongside it (`rrsi/llm.py`, `domains/cs/probe.py`, `domains/cs/policy.py`,
 Run everything offline — no network, no key, no spend:
 
 ```
-python3 tests/test_cs_probe_budget.py    265 checks   (spawns subprocesses; ~40s)
+python3 tests/test_cs_probe_budget.py    269 checks   (spawns subprocesses; ~40s)
 python3 tests/test_llm_backend.py         14
 python3 tests/test_cs_llm_policy.py       37
 python3 tests/test_cs_scenarios.py        27
 python3 tests/test_core.py                 8
                                         ----
-                                         351
+                                         355
 ```
 
 Line numbers are as of the commit this packet was written for; if they drift, the
@@ -278,7 +278,7 @@ endpoint: exit 3 with a reason, not a traceback).
   `finish.py` only sequences the four documented steps and stops on any non-zero
   exit. Neither can add information that is not already on disk — if the run did
   not record it, they print `unknown`.
-* **The 351 checks are mine.** They prove the properties I thought to assert; they
+* **The 355 checks are mine.** They prove the properties I thought to assert; they
   do not prove the ones I did not think of.
 * **The cap is correct for one process, one host.** §2.3 states the boundary; the
   lock is advisory and a network filesystem is not covered.

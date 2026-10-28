@@ -1358,6 +1358,52 @@ def test_a_torn_journal_tail_is_charged_not_skipped():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_every_trial_of_a_k_run_settles_its_own_calls():
+    """k>1: each trial's calls must settle, not just the first trial's.
+
+    The guard reserves per request, so a two-trial run reserves twice as often
+    as a one-trial run -- but `charge` was fed only trial 0's usage. The extra
+    reservations then sat unsettled, were charged to the cap at the worst case,
+    and were reported as `uncertain` for good. The first real k=2 run showed it
+    exactly: 89 reservations, 44 settlements.
+
+    A clean run makes `reserved == settled`, which is the property asserted
+    here. It is invisible at k=1, which is why every earlier run looked right.
+    """
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("k>1: skipped (run `python3 domains/cs/run_demo.py` first)", True)
+        return
+    reply = _ok(json.dumps({"final": "订单 O1001 当前状态：已签收。"}))
+    tmp = Path(tempfile.mkdtemp(prefix="probe_k2_"))
+    jp = tmp / "s.jsonl"
+    tag = f"k2test-{os.getpid()}-{int(time.time()) % 100000}"
+    argv = ["--tickets", "cs-order-status", "--k", "2", "--confirm",
+            "--max-calls", "12", "--max-tokens", "60000",
+            "--spend-ledger", str(jp), "--price-in", "0.28", "--price-out", "0.42"]
+    made: list[Path] = []
+    try:
+        with serving([reply] * 12) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL=tag):
+                code, out = _run_probe(argv)
+        check("k>1: the run completes", code == 0, out[-200:])
+        exp = next(r["exp"] for r in R._records(jp) if r.get("ev") == "start")
+        made = [ROOT / "runs" / "cs" / "jobs" / f"probe_{a}_{exp}"
+                for a in ("H_0", "H_evo")]
+        t = probe.Journal(jp).snapshot(exp)["totals"]
+        check("k>1: two trials were run per arm, four in total",
+              len(srv.seen) == 4, f"{len(srv.seen)} requests")
+        check("k>1: every reservation is settled -- no orphan charged to the cap",
+              t["reserved_calls"] == t["settled_calls"] == 4,
+              f"reserved {t['reserved_calls']} / settled {t['settled_calls']}")
+        check("k>1: so the report can say nothing is uncertain",
+              "uncertain : 0 call(s)" in out, out[-500:])
+    finally:
+        for d in made:
+            shutil.rmtree(d, ignore_errors=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_the_report_never_calls_an_uncertain_reservation_confirmed_spend():
     """The accounting rule, checked at the last place it can be broken: the print.
 
@@ -2210,6 +2256,7 @@ def main() -> int:
                test_the_probe_records_requested_and_served_separately_per_call,
                test_a_torn_journal_tail_is_charged_not_skipped,
                test_the_report_never_calls_an_uncertain_reservation_confirmed_spend,
+               test_every_trial_of_a_k_run_settles_its_own_calls,
                test_a_reservation_that_never_settled_is_not_confirmed,
                test_the_cache_rate_brackets_the_bill_instead_of_guessing_it,
                test_the_report_says_which_address_answered,

@@ -1275,7 +1275,18 @@ def _run(args) -> int:
                 if rec.get("reason") == "policy raised":
                     raise _Abort(f"{arm}/{tid}: {rec.get('error')}")
                 if not reused and not args.dry_run:
+                    # Every trial in this ticket, not just the first. The guard
+                    # reserves per *request*, and with k>1 the second trial's
+                    # requests were reserved under this same experiment while
+                    # only t0's usage ever reached the journal -- so the rest sat
+                    # there as reservations that never settled, charged to the
+                    # cap at the worst case and reported as uncertain forever.
+                    # Found on the first k=2 run: 89 reservations, 44
+                    # settlements, exactly half of them unpaired.
                     ledger.charge(rec.get("policy_tokens"))
+                    for j in range(1, args.k):
+                        rj = domain.load_trial(run.runs, job, tid, j) or {}
+                        ledger.charge(rj.get("policy_tokens"))
                 reused_n += int(reused)
                 print(f"  {tid:<28} {'ok  ' if rec.get('ok') else 'fail'} "
                       f"{('reused' if reused else '')} "

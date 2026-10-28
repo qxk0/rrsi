@@ -196,7 +196,7 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 265 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 269 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the
@@ -551,6 +551,28 @@ never-ask instruction is present — because the bug was in what got *sent*.
 Measured effect on the paid runs: the ten hand-written tickets moved from
 0.20/0.30 to 0.40/0.60 (`+0.10` → `+0.20`), and the new forced split separates
 the arms at all (0.67 → 1.00) where before the fix it tied at 0.33.
+
+### F20 — with k>1, only the first trial's calls were settled
+
+`charge()` was called once per ticket with `trial[0]`'s usage. The guard reserves
+per *request*, so a `k=2` run reserves for both trials while only the first
+one's usage ever reached the journal: the rest stayed as reservations with no
+settlement, charged to the cap at the worst case and reported as `uncertain`
+forever. The first real `k=2` run showed it exactly — 89 reservations, 44
+settlements, 45 unpaired — and the report dutifully printed `uncertain : 45` next
+to a cap charge of 27,000,000 estimated tokens.
+
+Invisible at `k=1`, where `reserved == settled` by construction, which is why
+every earlier run was clean. Fixed by charging every trial in the ticket's group,
+and pinned by `test_every_trial_of_a_k_run_settles_its_own_calls` (four trials,
+four reservations, four settlements, `uncertain : 0`).
+
+The same run exposed a second half in the reporter: `build()` read `trial[0]`
+only, so with `k>1` the paired table and the cost table described half the
+measurement and the "journal settles N but trials account for M" line blamed a
+phantom aborted run. `build()` now aggregates all `k` trials, prints `2/2`
+instead of a bare `ok` when a ticket was measured more than once, and counts a
+ticket as solved only if every trial passed.
 
 ### A probe must not delete the thing it is measuring from
 

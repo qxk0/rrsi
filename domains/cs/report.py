@@ -159,11 +159,18 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
     for tid in ids:
         cell = {}
         for arm in arms:
-            rec = trial(args.jobs, f"probe_{arm}_{exp}", tid, 0)
-            cell[arm] = rec
-            if rec and rec.get("policy"):
-                brains.add(rec["policy"])
-        if any(cell[a] is None for a in arms):
+            # Every trial of this ticket, not just t0. With k>1 the later
+            # trials are real measurements whose calls the journal settled, so a
+            # table built from t0 alone would under-report both the success rate
+            # and the cost -- and would attribute the difference to a phantom
+            # aborted run.
+            recs = [trial(args.jobs, f"probe_{arm}_{exp}", tid, j)
+                    for j in range(k)]
+            cell[arm] = recs
+            for rec in recs:
+                if rec and rec.get("policy"):
+                    brains.add(rec["policy"])
+        if any(r is None for a in arms for r in cell[a]):
             unmeasured.append(tid)
         rows.append((tid, cell))
 
@@ -173,10 +180,17 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
     eps = Journal(jp).endpoints(exp)
     local = [u for u in eps if _is_loopback(u)]
 
-    def pt(rec):
-        t = (rec or {}).get("policy_tokens") or {}
-        return (int(t.get("calls") or 0), int(t.get("input") or 0),
-                int(t.get("output") or 0))
+    def pt(recs):
+        c = i = o = 0
+        for rec in recs:
+            t = (rec or {}).get("policy_tokens") or {}
+            c += int(t.get("calls") or 0)
+            i += int(t.get("input") or 0)
+            o += int(t.get("output") or 0)
+        return (c, i, o)
+
+    def solved(recs) -> bool:
+        return bool(recs) and all(r and r.get("ok") for r in recs)
 
     def cost(rec):
         _c, i, o = pt(rec)
@@ -184,10 +198,10 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
 
     measured = [(t, c) for t, c in rows if all(c[a] for a in arms)]
     n = len(measured) or 1
-    s0 = sum(1 for _, c in measured if c["H_0"].get("ok")) / n
-    s1 = sum(1 for _, c in measured if c["H_evo"].get("ok")) / n
+    s0 = sum(1 for _, c in measured if solved(c["H_0"])) / n
+    s1 = sum(1 for _, c in measured if solved(c["H_evo"])) / n
     both = sum(1 for _, c in measured
-               if c["H_0"].get("ok") and c["H_evo"].get("ok"))
+               if solved(c["H_0"]) and solved(c["H_evo"]))
 
     pilot = [t for t, _ in measured if args.pilot and t in args.pilot]
     kept = [(t, c) for t, c in measured if t not in pilot] if pilot else []
@@ -249,17 +263,25 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
     A("|---|---|---|---|---|---|---|---|")
     for tid, c in rows:
         x, y = c["H_0"], c["H_evo"]
-        if x is None or y is None:
+        if any(r is None for r in x + y):
             A(f"| `{tid}` | — | — | **not measured** | — | — | — | — |")
             continue
+
+        def cell_label(recs) -> str:
+            # k=1 reads "ok"/"fail". k>1 reads "2/2", because "ok" for a ticket
+            # that passed once and failed once would be a claim about a trial
+            # that did not pass.
+            good = sum(1 for r in recs if r.get("ok"))
+            return ("ok" if good == len(recs) else "fail") if len(recs) == 1 \
+                else f"{good}/{len(recs)}"
+
         mark = {(True, True): "both", (False, False): "neither",
                 (True, False): "H_0 only", (False, True): "H_evo only"}[
-            (bool(x.get("ok")), bool(y.get("ok")))]
+            (solved(x), solved(y))]
         c0, i0, o0 = pt(x)
         c1, i1, o1 = pt(y)
-        A(f"| `{tid}` | {'ok' if x.get('ok') else 'fail'} | "
-          f"{'ok' if y.get('ok') else 'fail'} | {mark} | {c0} | {i0:,}/{o0:,} | "
-          f"{c1} | {i1:,}/{o1:,} |")
+        A(f"| `{tid}` | {cell_label(x)} | {cell_label(y)} | {mark} | {c0} | "
+          f"{i0:,}/{o0:,} | {c1} | {i1:,}/{o1:,} |")
     A("")
     if measured:
         A(f"**paired success**: {both}/{len(measured)} tickets solved by both "
@@ -270,8 +292,8 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
           "This is a coverage failure, not a score of zero.")
         A("")
     if kept:
-        k0 = sum(1 for _, c in kept if c["H_0"].get("ok")) / len(kept)
-        k1 = sum(1 for _, c in kept if c["H_evo"].get("ok")) / len(kept)
+        k0 = sum(1 for _, c in kept if solved(c["H_0"])) / len(kept)
+        k1 = sum(1 for _, c in kept if solved(c["H_evo"])) / len(kept)
         A(f"excluding {len(pilot)} pilot sample(s) ({', '.join(pilot)}), "
           f"n={len(kept)}: {k0:.2f} → {k1:.2f}, gain **{k1 - k0:+.2f}**")
         A("")
@@ -292,13 +314,13 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
     for arm in arms:
         hist: dict[str, int] = {}
         for _t, c in measured:
-            r = c[arm]
-            if r.get("ok"):
-                continue
-            for part in (r.get("reason") or "unknown").split(";"):
-                part = part.strip()
-                if part:
-                    hist[part] = hist.get(part, 0) + 1
+            for r in c[arm]:
+                if r.get("ok"):
+                    continue
+                for part in (r.get("reason") or "unknown").split(";"):
+                    part = part.strip()
+                    if part:
+                        hist[part] = hist.get(part, 0) + 1
         if not hist:
             A(f"*{arm}:* none")
         else:

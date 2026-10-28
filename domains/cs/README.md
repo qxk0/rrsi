@@ -254,7 +254,7 @@ and dollars rather than skipped, a second **process** is refused instead of shar
 the cap, a ledger that shrinks is a fault rather than fresh room, a reservation
 written before the journal stored money is priced rather than counted as $0, an
 uncertain reservation is never printed as confirmed usage, and the amount is capped
-in dollars as well as tokens — by counting HTTP requests on a fake endpoint (265
+in dollars as well as tokens — by counting HTTP requests on a fake endpoint (269
 checks, offline; the lock tests spawn real subprocesses and kill one with SIGKILL).
 It also checks the thing that protects against a false result rather than a false
 number: a run against a loopback address must be labelled as one, both in the
@@ -332,10 +332,29 @@ it never had.
 `k=1`, all tickets measured:
 
 ```
-                        H_0    H_evo   gain
-ten hand-written (89d4b4) 0.40   0.60   +0.20   (n=10; n=9 without the pilot: 0.33 -> 0.56)
-forced split    (8cb8cb)  0.67   1.00   +0.33   (n=9)
+                          H_0    H_evo   gain
+ten hand-written (89d4b4)  0.40   0.60   +0.20   k=1, n=10 (n=9 without the pilot: 0.33 -> 0.56)
+forced split    (8cb8cb)   0.67   1.00   +0.33   k=1, n=9
+forced split    (dfb8d6)   0.62   1.00   +0.38   k=2, n=8
 ```
+
+The `k=2` run is the one that says what the difference *is*. Every ticket behaved
+identically in both of its trials, in both arms: the three `forced_retry` tickets
+went `0/2` for `H_0` and `2/2` for `H_evo`, and the five others went `2/2` for
+both. So the entire gain — on this set, with this model — is one seam:
+
+```
+           H_0 calls   H_evo calls   outcome
+retry      2 per trial  4 per trial  1 extra call converts a guaranteed failure into a success
+the other  6 per trial  6 per trial  identical, both arms, both trials
+```
+
+That is a narrow claim and a checkable one: `_call_with_retry` pays one extra
+request and recovers a ticket that would otherwise die on a single `TRANSIENT`
+error. The other three seams (argument validation, error resolution, goal
+splitting) produced no measurable difference here, because the model already
+covers them — which is a result about this model and these tickets, not about
+the seams in general.
 
 The `forced` split is nine tickets whose answers exist only in the backend, each
 with one hazard a scaffold exists to absorb: a read that times out once, a
