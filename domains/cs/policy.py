@@ -275,7 +275,8 @@ class LLMPolicy:
         # one.
         meta = llm.last_meta() or {}
         row = {k: meta[k] for k in
-               ("requested", "served", "id", "finish", "fp", "usage_raw")
+               ("requested", "served", "id", "endpoint", "finish", "fp",
+                "usage_raw")
                if meta.get(k) is not None}
         row.update({"req": llm.last_request_id(),
                     "input": int((u or {}).get("input") or 0),

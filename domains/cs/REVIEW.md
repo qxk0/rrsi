@@ -3,19 +3,19 @@
 An index, not a summary: every claim points at a line in the real file and at the
 test that would fail if it stopped being true. Files referenced here are attached
 alongside it (`rrsi/llm.py`, `domains/cs/probe.py`, `domains/cs/policy.py`,
-`domains/cs/caliber.py`, `tests/test_cs_probe_budget.py`,
-`tests/test_llm_backend.py`).
+`domains/cs/caliber.py`, `domains/cs/report.py`, `domains/cs/finish.py`,
+`tests/test_cs_probe_budget.py`, `tests/test_llm_backend.py`).
 
 Run everything offline — no network, no key, no spend:
 
 ```
-python3 tests/test_cs_probe_budget.py    230 checks   (spawns subprocesses; ~40s)
+python3 tests/test_cs_probe_budget.py    253 checks   (spawns subprocesses; ~40s)
 python3 tests/test_llm_backend.py         14
 python3 tests/test_cs_llm_policy.py       35
 python3 tests/test_cs_scenarios.py        26
 python3 tests/test_core.py                 8
                                         ----
-                                         313
+                                         336
 ```
 
 Line numbers are as of the commit this packet was written for; if they drift, the
@@ -29,9 +29,9 @@ function name in the same cell is the durable reference.
 
 | what | where |
 |---|---|
-| the chain: `H_i = sha256(H_{i-1} ‖ record_i)[:16]` | `probe.py:79` (`_chain`), `GENESIS` at `:75` |
-| `append` fsyncs, and repairs a missing final newline first | `probe.py:148` |
-| `snapshot()` sums *and* returns a verdict | `probe.py:172` |
+| the chain: `H_i = sha256(H_{i-1} ‖ record_i)[:16]` | `probe.py:80` (`_chain`), `GENESIS` at `:76` |
+| `append` fsyncs, and repairs a missing final newline first | `probe.py:149` |
+| `snapshot()` sums *and* returns a verdict | `probe.py:173` |
 | states: `ok` / `torn` / `unbounded` / `duplicate` / `dangling` / `tampered` / `corrupt` | docstring of `snapshot`, `:172` |
 
 Every failure used to arrive as *a slightly different number* and look like normal
@@ -47,7 +47,7 @@ spending. Each one is now a named state:
 | `tampered` | the chain does not verify at some line | refuse to start |
 | `corrupt` | an unreadable line that is not the tail and is not sealed | refuse to start |
 
-"Refuse to start" is `exit 3` with nothing spent (`probe.py:1140`). A corrupt
+"Refuse to start" is `exit 3` with nothing spent (`probe.py:1178`). A corrupt
 ledger raises `LedgerCorrupt`, which lives in `policy.py` rather than `probe.py`
 on purpose: `PolicyError` wrapping would have turned it into "the policy raised",
 i.e. an endpoint problem to be retried on the next ticket.
@@ -63,12 +63,12 @@ C_reserve = ( T_in,est · P_in + T_out,max · P_out ) / 10^6
 
 | what | where |
 |---|---|
-| the formula, as code | `probe.py:646` (`price()`) |
-| checked before the request, after the other two caps | `probe.py:651` (`guard`), money at `:670` |
-| reserve record stores the dollar figure, not the tokens | `probe.py:678` |
-| restored from the journal, never recomputed from tokens | `probe.py:576` (`_apply`) |
-| no price ⇒ exit 3 before anything loads | `probe.py:996` |
-| price without a cap ⇒ "prices the run, does not limit it" | `probe.py:1003` |
+| the formula, as code | `probe.py:669` (`price()`) |
+| checked before the request, after the other two caps | `probe.py:674` (`guard`), money at `:692` |
+| reserve record stores the dollar figure, not the tokens | `probe.py:701` |
+| restored from the journal, never recomputed from tokens | `probe.py:599` (`_apply`) |
+| no price ⇒ exit 3 before anything loads | `probe.py:1036` |
+| price without a cap ⇒ "prices the run, does not limit it" | `probe.py:1044` |
 
 ### 2.1 A reservation that predates the money field is not free
 
@@ -77,11 +77,11 @@ Summing those as $0 is the one error direction a money cap must never fail in: t
 cap silently gains room for every call an earlier version made. They cannot be
 repriced *honestly* either — the record has no rate — so:
 
-* `snapshot` counts them (`unpriced`, `unpriced_in/out`, `probe.py:259`);
+* `snapshot` counts them (`unpriced`, `unpriced_in/out`, `probe.py:260`);
 * `_apply` prices them at **today's** rate into `est_usd` and into the cap
-  (`probe.py:582-587`);
-* the report says so, in words: repriced, a floor, not history (`probe.py:1172`,
-  `:1410`).
+  (`probe.py:605-610`);
+* the report says so, in words: repriced, a floor, not history (`probe.py:1214`,
+  `:1471`).
 
 Measured on the real journal: 4 pilot reservations, no `usd`, 1,762 in + 2,048 out.
 Before this fix a `--max-usd 0.01` resume saw **$0.00 spent**; now it sees
@@ -96,7 +96,7 @@ Test: `a_reservation_written_before_money_existed_is_not_free`.
 | `settled_estimated` | provider counters × configured prices | price, cache discount, reasoning billed separately |
 | `provider_billed_usd` | the provider's page (`--billed-usd`) | nothing — or it is `unknown` |
 
-Printed at `probe.py:1529`. Tests: `a_money_cap_is_a_cap_not_a_readout`,
+Printed at `probe.py:1606`. Tests: `a_money_cap_is_a_cap_not_a_readout`,
 `the_money_cap_survives_a_restart` (old spend eats the new cap; a corrected price
 does not rewrite past spend but prices the next call at the new rate),
 `a_money_cap_without_a_price_is_refused`,
@@ -107,17 +107,17 @@ does not rewrite past spend but prices the next call at the new rate),
 It is the right minimum and it is not sufficient: two processes can both read the
 same total and both conclude the whole cap is theirs. So:
 
-* **Disk is the fact, not the max.** `refresh()` (`probe.py:598`) adopts the
+* **Disk is the fact, not the max.** `refresh()` (`probe.py:621`) adopts the
   journal wholesale and treats a *shrink* as a fault — fewer calls, reservations
   or tokens than this process already wrote means records were deleted or
   rewritten, and a budget that loses history is not a cap (`LedgerCorrupt`). A
   `max(memory, disk)` would have papered over exactly that case.
   Test: `refresh_treats_a_shrinking_journal_as_a_fault`.
-* **One writer, enforced by the OS.** `_ProcLock` (`probe.py:406`) takes a
+* **One writer, enforced by the OS.** `_ProcLock` (`probe.py:426`) takes a
   non-blocking exclusive `msvcrt.locking` / `fcntl.flock` on byte 0 of the
   journal's `.lock` sidecar for the whole process lifetime; a second probe exits 3
-  before it can spend (`probe.py:929`). The two primitives are separate functions
-  (`probe.py:384`, `:395`) so the branch that ran can be named.
+  before it can spend (`probe.py:1017`). The two primitives are separate functions
+  (`probe.py:405`, `:416`) so the branch that ran can be named.
 * **The honest limit.** Correct for exactly one process on one host. The lock is
   advisory — a program that does not use this code will not respect it — and
   `msvcrt`/`flock` over an NFS/SMB share is not reliable mutual exclusion.
@@ -127,7 +127,7 @@ same total and both conclude the whole cap is theirs. So:
   child holds the journal, a second child exits 9 without sending anything, the
   holder is killed with SIGKILL/TerminateProcess, and the journal must be
   acquirable again within seconds. Clean exit and exception exit are checked the
-  same way. `_lock_kind()` (`probe.py:374`) makes the test report *which* branch
+  same way. `_lock_kind()` (`probe.py:395`) makes the test report *which* branch
   it exercised, and the other branch is reported as untested-by-absence rather
   than silently implied.
   Tests: `two_processes_do_not_each_get_the_whole_budget` (in-process handles),
@@ -144,10 +144,10 @@ sent — so the tail is charged at a stated bound:
   empirical;
 * failing that, `unbounded` and refuse — never a guess.
 
-Charged in tokens, in dollars, and as one call (`probe.py:293-322`). `seal_torn`
-(`probe.py:324`) then writes a `seal` record stating that cost, so the next reader
+Charged in tokens, in dollars, and as one call (`probe.py:294-323`). `seal_torn`
+(`probe.py:325`) then writes a `seal` record stating that cost, so the next reader
 sums a fact instead of re-deriving a guess. Sealing happens on the same path at
-startup *and* from `refresh()` (`_seal_if_torn`, `probe.py:557`) — a tail that
+startup *and* from `refresh()` (`_seal_if_torn`, `probe.py:580`) — a tail that
 appears mid-run was written by something else, and re-deriving it on every
 subsequent request would let the charge drift as the run's own peak prompt grows.
 Test: `a_torn_tail_that_appears_mid_run_is_sealed_once`.
@@ -155,19 +155,19 @@ Test: `a_torn_tail_that_appears_mid_run_is_sealed_once`.
 ### 2.5 Reserve and settle are traceable per request
 
 Every request gets `req = token_hex(4)`, written on the reserve record *before*
-the request leaves the process (`probe.py:677`), and carried into `llm.py` as a
-correlation handle (`llm.py:114`). `charge()` (`probe.py:698`) writes one settle
+the request leaves the process (`probe.py:700`), and carried into `llm.py` as a
+correlation handle (`llm.py:114`). `charge()` (`probe.py:721`) writes one settle
 record per call, keyed by `req`. Detectable rather than invisible: a settlement
 for a request that was never reserved (`dangling`), two settlements for one
 request (`duplicate`), and reservations that never settled — reported as
 `N reservation(s) with no usage returned`, charged at the worst case against the
-cap and explicitly **not** counted as usage (`probe.py:1460`).
+cap and explicitly **not** counted as usage (`probe.py:1513`).
 
 ### 2.6 The report names the kind of number it is printing
 
 `est` is what the guard charged. That is the right thing to charge and the wrong
 thing to call usage, so the spend block carries four named lines
-(`probe.py:1398`):
+(`probe.py:1441`):
 
 ```
 spent by this experiment: 3 calls (2 confirmed, 1 uncertain -- 1 of them from an unreadable line), est 2,811
@@ -184,23 +184,46 @@ Test: `the_report_never_calls_an_uncertain_reservation_confirmed_spend`.
 | what | where |
 |---|---|
 | per-call record built from the response body | `llm.py:406` (openai), `:303` (vertex) |
-| cleared before every call (no inheritance) | `llm.py:503-505` |
+| cleared before every call (no inheritance) | `llm.py:509-511` |
 | accessors, incl. the request-id handle | `llm.py:114`, `:119`, `:138` |
 | carried into the trial file | `policy.py` (`spent["calls_log"]`) |
-| carried onto the journal's settle line | `probe.py:711` |
-| read back on resume | `probe.py:347` (`Journal.models`) |
-| printed with the mismatch warning | `probe.py:1498` |
+| carried onto the journal's settle line | `probe.py:730` |
+| read back on resume | `probe.py:348` (`Journal.models`) |
+| printed with the mismatch warning | `probe.py:1562` |
 
-The row is `{requested, served, id, finish, fp, usage_raw}`. Three properties are
-tested rather than assumed:
+The row is `{requested, served, id, endpoint, finish, fp, usage_raw}`. Four
+properties are tested rather than assumed:
 
 * a reply without `model` leaves `served` **absent**, never inherited from the
-  previous call (`llm.py:503`, plus `test_llm_backend.py` asserting the previous
+  previous call (`llm.py:509`, plus `test_llm_backend.py` asserting the previous
   call's id does not survive);
 * `usage_raw` keeps what the mapper drops — a breakdown under a field name this
   code does not read stays visible;
 * the report says out loud that an exact match proves only the interface's own
-  claim about its id, not the deployment, the price, or the bill (`:1503`).
+  claim about its id, not the deployment, the price, or the bill (`:1570`);
+* the **address** that answered is recorded beside the id. See §3.1 — the id alone
+  cannot separate a measurement from a rehearsal, because a stub reports one too.
+
+### 3.1 The address is part of the evidence, not decoration
+
+The served id catches a provider quietly serving an alias. It does not catch the
+other case: the same probe run against a local stub, whose endpoint answers
+`{"model": "<the id you asked for>", "usage": {...}}` exactly like the provider it
+imitates. Every field in the row then agrees with a real run, `provider_billed_usd`
+reads `unknown` in both, and the table is quotable — while measuring nothing. The
+rehearsal is also the first thing anyone runs end to end, so the two would have
+shared a file name and a digest shape.
+
+So `_call_openai` puts the URL in `last_meta()` (`llm.py:406`), `policy.py` copies
+it into the per-call row, the settle carries it as `evidence[].endpoint`
+(`probe.py:730`), and `Journal.endpoints(exp)` (`probe.py:374`) reads it back. Both
+reports print it, and `_is_loopback` (`probe.py:777`) decides whether to print a
+warning **above** the numbers saying the run was not against a provider and
+nothing in it is a model result. Absent stays absent: the pilot's settlements
+predate the field, so its row reads `unknown` — the truth about a run whose
+address was never written down.
+
+Test: `the_report_says_which_address_answered`.
 
 ## 4. `caliber.py`: a lean, never a verdict
 
@@ -211,20 +234,20 @@ prints "an interface observation, not a proof" (`:269`).
 
 | requirement | where |
 |---|---|
-| raw `usage` saved verbatim, unknown fields included | `llm.py:406` → `caliber.py:283` |
-| reasoning relation labelled as observation / unconfirmed | `caliber.py:269` |
-| cache recorded separately, never subtracted from input | `caliber.py:296` |
-| both readings priced; neither declared the bill | `caliber.py:360` |
-| `provider_billed_usd: unknown` stated, not filled in | `caliber.py:378` |
-| two requests, hard cap, no retries | `caliber.py:122` (`max_retries=1`), `:150` |
+| raw `usage` saved verbatim, unknown fields included | `llm.py:406` → `caliber.py:288` |
+| reasoning relation labelled as observation / unconfirmed | `caliber.py:320` |
+| cache recorded separately, never subtracted from input | `caliber.py:349` |
+| both readings priced; neither declared the bill | `caliber.py:371` |
+| `provider_billed_usd: unknown` stated, not filled in | `caliber.py:382` |
+| two requests, hard cap, no retries | `caliber.py:123` (`max_retries=1`), `:133` |
 | the two calls happen under the same journal lock | `caliber.py:193` |
-| configuration checked *before* a reservation is written | `caliber.py:157` |
+| configuration checked *before* a reservation is written | `caliber.py:174` |
 
 **Budget semantics** (changed this round): the experiment key is
 `caliber-<YYYYMMDD>-<model>` (`:211`), not a per-second stamp. A clock-keyed
 journal handed every re-run a fresh two-call allowance — the restart bug in
 miniature, inside the one file whose purpose is measuring cost. Now a second
-calibration of the same model on the same day is **refused at startup** (`:230`)
+calibration of the same model on the same day is **refused at startup** (`:233`)
 unless `--reset-spend` is passed, and `--max-calls` defaults to 2, which is the
 whole measurement.
 
@@ -241,7 +264,13 @@ endpoint: exit 3 with a reason, not a traceback).
   / reasoning 100`. There is no 10-ticket result in this repository, and the
   scripted dry run (`H_0 → H_evo` on the ten tickets) is explicitly labelled "NOT
   model results" by the probe itself.
-* **The 313 checks are mine.** They prove the properties I thought to assert; they
+* **`report.py` and `finish.py` are convenience over the same files, not a second
+  implementation.** `report.py` re-derives its numbers from `runs/cs/jobs/` and the
+  journal and never writes to it (sealing is `probe.py`'s job, under the lock);
+  `finish.py` only sequences the four documented steps and stops on any non-zero
+  exit. Neither can add information that is not already on disk — if the run did
+  not record it, they print `unknown`.
+* **The 336 checks are mine.** They prove the properties I thought to assert; they
   do not prove the ones I did not think of.
 * **The cap is correct for one process, one host.** §2.3 states the boundary; the
   lock is advisory and a network filesystem is not covered.
@@ -257,3 +286,26 @@ endpoint: exit 3 with a reason, not a traceback).
   folded into "spent".
 * **Repricing an unpriced reservation is arithmetic on a rate that was never
   written down.** It is a floor computed at today's price, not a reconstruction.
+
+## 6. The reporters derive, they do not remember
+
+| what | where |
+|---|---|
+| reads the journal with the ledger's own reader | `report.py:60` (`_records`) |
+| picks an experiment, and refuses to invent one | `report.py:79` (`pick`) |
+| recomputes the money claims standalone | `report.py:104` (`money`) |
+| a ticket with no trial file is printed as `not measured` | `report.py:226` |
+| the endpoint row and the loopback banner | `report.py:136` (`build`), `_short` at `:131` |
+| reads the experiment digest out of the probe's output | `finish.py:75` (`_digest_from`) |
+| the refusals, before any subprocess exists | `finish.py:111` |
+| stops on the first non-zero exit, and says which step | `finish.py:179` |
+
+Neither file can add information that is not on disk: `report.py` opens the
+journal for reading only (sealing a torn tail stays in `probe.py`, under the lock),
+and `finish.py` only sequences the four steps. If a run did not record something,
+they print `unknown` — which is why the pilot's `served` and `endpoint` rows stay
+`unknown` rather than being backfilled from the configured name.
+
+Tests: `the_runner_refuses_and_names_what_is_missing` (five refusals, none of which
+starts a subprocess), `the_runner_pins_the_report_to_the_experiment_it_ran`,
+`the_report_says_which_address_answered`.

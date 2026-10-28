@@ -51,8 +51,10 @@ sys.path.insert(0, str(ROOT / "domains" / "cs"))
 
 from rrsi import llm                                            # noqa: E402
 import caliber                                                  # noqa: E402
+import finish                                                   # noqa: E402
 import policy as P                                              # noqa: E402
 import probe                                                    # noqa: E402
+import report as R                                              # noqa: E402
 import tasks as T                                               # noqa: E402
 from world import World                                         # noqa: E402
 
@@ -553,6 +555,18 @@ def _run_probe(argv: list[str]) -> tuple[int, str]:
     return code, buf.getvalue()
 
 
+def _run_report(argv: list[str]) -> tuple[int, str]:
+    buf = io.StringIO()
+    saved = sys.argv
+    sys.argv = ["report.py"] + argv
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = R.main()
+    finally:
+        sys.argv = saved
+    return code, buf.getvalue()
+
+
 def _run_caliber(argv: list[str]) -> tuple[int, str]:
     buf = io.StringIO()
     saved = sys.argv
@@ -581,6 +595,77 @@ def test_the_entry_point_refuses_before_it_spends():
         check("entry: it says why", "refusing to spend" in out, out[:90].strip())
         check("entry: nothing was installed on the llm module",
               llm._guard is None)
+
+
+def _run_finish(argv: list[str]) -> tuple[int, str]:
+    buf = io.StringIO()
+    saved = sys.argv
+    sys.argv = ["finish.py"] + argv
+    try:
+        with contextlib.redirect_stdout(buf):
+            code = finish.main()
+    finally:
+        sys.argv = saved
+    return code, buf.getvalue()
+
+
+def test_the_runner_refuses_and_names_what_is_missing():
+    """`finish.py` is the file that spends money on the operator's behalf, so its
+    refusals are the safety property. Each one has to happen before a subprocess
+    is started -- a runner that begins the calibration and *then* discovers there
+    is no cap has already spent the calibration.
+    """
+    with env():
+        code, out = _run_finish([])
+        check("finish: no --confirm, no spend", code == 3, f"exit={code}")
+        check("finish: and it says the amount of work it covers",
+              "calibration, a smoke test and a ten-ticket probe" in out,
+              out[:160])
+
+        code, out = _run_finish(["--confirm", "--max-usd", "0.05"])
+        check("finish: a cap with no price is refused", code == 3, f"exit={code}")
+        check("finish: because without a price the cap cannot be evaluated",
+              "not a budgeted experiment" in out, out[-160:])
+
+        code, out = _run_finish(["--confirm", "--price-in", "0.28"])
+        check("finish: a price with no cap is refused -- the cap is the operator's "
+              "to set", code == 3 and "yours to set" in out, out[-160:])
+
+        code, out = _run_finish(["--confirm", "--price-in", "0.28",
+                                 "--max-usd", "0.05", "--limit", "10",
+                                 "--max-calls", "8"])
+        check("finish: a call cap that cannot cover 10 tickets x 2 arms is refused "
+              "before it starts", code == 3, f"exit={code}")
+        check("finish: and it does the arithmetic out loud",
+              "cannot cover" in out, out[-200:])
+
+        code, out = _run_finish(["--confirm", "--price-in", "0.28",
+                                 "--max-usd", "0.05", "--max-calls", "40"])
+        check("finish: no endpoint is a refusal with a reason, not a traceback",
+              code == 3 and "backend is not configured" in out, out[-200:])
+        check("finish: and nothing was installed on the llm module",
+              llm._guard is None)
+
+
+def test_the_runner_pins_the_report_to_the_experiment_it_ran():
+    """The report must describe the run that just happened, and nothing else.
+
+    `report.py` with no `--exp` picks the newest experiment that has settlements.
+    That is the wrong rule here: if every ticket in the ten was reused from an
+    earlier run, the ten settle nothing, the *smoke test* becomes the newest one
+    with settlements, and the deliverable would describe one ticket while being
+    read as ten. So the digest is read out of the probe's own output, and a run
+    that cannot be pinned refuses to produce a report instead of guessing.
+    """
+    got = finish._digest_from(
+        "budget scope: experiment 3ef510, cap 10 calls / 60,000 est. tokens")
+    check("finish: the experiment digest is read from the probe's own line",
+          got == "3ef510", str(got))
+    check("finish: output with no digest yields None, never a default",
+          finish._digest_from("nothing here") is None)
+    src = (ROOT / "domains" / "cs" / "finish.py").read_text(encoding="utf-8")
+    check("finish: the report step is given --exp, so it cannot drift to another "
+          "experiment", '"--exp", exp' in src, "report argv")
 
 
 def test_a_dry_run_measures_the_pipeline_for_free():
@@ -1329,6 +1414,108 @@ def test_the_report_never_calls_an_uncertain_reservation_confirmed_spend():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_the_report_says_which_address_answered():
+    """Provenance, checked where it can actually be lost: the printed table.
+
+    The bug this prevents is subtle and it is the one that manufactures a
+    result. A stub endpoint answers `{"model": "deepseek-flash", "usage": {...}}`
+    exactly like the provider it imitates, so the served-model field agrees with
+    the real thing and the numbers look committed. What is *not* the same is
+    where the request went, and that is the only fact in the record that
+    separates a rehearsal from a measurement. So every settlement carries the
+    address, the terminal report prints it, and the markdown report states that
+    a loopback address means no model answered.
+    """
+    if not (ROOT / "runs" / "cs" / "frontier.json").exists():
+        check("endpoint: skipped (run `python3 domains/cs/run_demo.py` first)",
+              True)
+        return
+    reply = (200, {"model": "stub-model", "id": "stub-1",
+                   "choices": [{"message": {"role": "assistant",
+                                            "content": json.dumps(
+                                                {"final": "订单 O1001 当前状态：已签收。"})},
+                                "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 900, "completion_tokens": 20}})
+    tmp = Path(tempfile.mkdtemp(prefix="probe_endpoint_"))
+    jp = tmp / "s.jsonl"
+    made: list[Path] = []
+    try:
+        with serving([reply] * 8) as srv:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL="real-looking-id"):
+                code, out = _run_probe(["--limit", "1", "--confirm",
+                                        "--max-calls", "20", "--max-tokens",
+                                        "60000", "--spend-ledger", str(jp),
+                                        "--price-in", "0.28",
+                                        "--price-out", "0.42",
+                                        "--max-usd", "1"])
+        check("endpoint: the run settles against the stub", code == 0,
+              out[-300:])
+        exp = next(r["exp"] for r in R._records(jp) if r.get("ev") == "start")
+        made = [ROOT / "runs" / "cs" / "jobs" / f"probe_{a}_{exp}"
+                for a in ("H_0", "H_evo")]
+
+        eps = probe.Journal(jp).endpoints(exp)
+        check("endpoint: the settlement records the address, not just the model",
+              len(eps) == 1 and eps[0].startswith("http://127.0.0.1"),
+              str(eps))
+        check("endpoint: the terminal report prints it",
+              bool(eps) and f"endpoint: {eps[0]}" in out, out[-400:])
+        check("endpoint: and says that address is on this machine, so this is "
+              "not a model result", "on this machine" in out, out[-400:])
+
+        code2, _ = _run_report(["--exp", exp, "--spend-ledger", str(jp),
+                                "--price-in", "0.28", "--price-out", "0.42",
+                                "--out", str(tmp / "r.md")])
+        md = (tmp / "r.md").read_text(encoding="utf-8")
+        check("endpoint: the deliverable builds", code2 == 0, str(code2))
+        check("endpoint: the markdown has an endpoint row naming the host",
+              any(ln.startswith("| endpoint |") and "127.0.0.1" in ln
+                  for ln in md.splitlines()),
+              [ln for ln in md.splitlines() if ln.startswith("| endpoint")])
+        check("endpoint: and warns, above the numbers, that a stub answered",
+              "not to a provider" in md
+              and "nothing here is a model result" in md, md[:400])
+        check("endpoint: the served id is still reported -- the warning does not "
+              "suppress the observation",
+              "| served model | `stub-model` |" in md,
+              [ln for ln in md.splitlines() if "served model" in ln])
+
+        # A reply with no `model` field at all. Two independently reported facts
+        # must not become one branch: "which model" is unobservable here, "where
+        # it went" is not, and a version of this code that folded them into a
+        # single if/elif would print one and silently drop the other.
+        bare = (200, {"choices": [{"message": {"role": "assistant",
+                                               "content": json.dumps(
+                                                   {"final": "订单 O1001 当前状态：已签收。"})},
+                                 "finish_reason": "stop"}],
+                      "usage": {"prompt_tokens": 900, "completion_tokens": 20}})
+        jp2 = tmp / "s2.jsonl"
+        with serving([bare] * 8) as srv2:
+            with env(RRSI_BACKEND="openai", RRSI_BASE_URL=_base(srv2),
+                     RRSI_API_KEY="x", RRSI_SEARCH_MODEL="no-served-id"):
+                code3, out3 = _run_probe(["--limit", "1", "--confirm",
+                                          "--max-calls", "20", "--max-tokens",
+                                          "60000", "--spend-ledger", str(jp2),
+                                          "--max-usd", "1",
+                                          "--price-in", "0.28",
+                                          "--price-out", "0.42"])
+        exp3 = next(r["exp"] for r in R._records(jp2) if r.get("ev") == "start")
+        made += [ROOT / "runs" / "cs" / "jobs" / f"probe_{a}_{exp3}"
+                 for a in ("H_0", "H_evo")]
+        check("endpoint: a reply without a model id still settles", code3 == 0,
+              out3[-300:])
+        check("endpoint: the missing model is reported as an assumption",
+              "the reply carried no `model` field" in out3, out3[-500:])
+        check("endpoint: and the address is still printed beside it, because "
+              "the two facts have different sources",
+              "endpoint: http://127.0.0.1" in out3, out3[-500:])
+    finally:
+        for d in made:
+            shutil.rmtree(d, ignore_errors=True)     # only the two dirs above
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_the_journal_detects_edits_duplicates_and_dangling_settlements():
     """The four ways a ledger stops being a record of what happened.
 
@@ -1831,8 +2018,10 @@ def test_the_caliber_probe_spends_two_calls_and_names_the_verdict():
 
 
 def test_the_caliber_probe_refuses_without_confirm():
-    with env():
-        code, out = _run_caliber([])
+    """A guard that only installs itself after the first expensive mistake is
+    not a guard. The refusal has to come before anything is spent -- and it has
+    to be a sentence, not a traceback."""
+    code, out = _run_caliber([])
     check("caliber: no --confirm, no spend", code == 3, f"exit={code}")
     check("caliber: it says so", "refusing to spend" in out, out[:90].strip())
     check("caliber: nothing was installed on the llm module", llm._guard is None)
@@ -1888,6 +2077,9 @@ def main() -> int:
                test_the_probe_records_requested_and_served_separately_per_call,
                test_a_torn_journal_tail_is_charged_not_skipped,
                test_the_report_never_calls_an_uncertain_reservation_confirmed_spend,
+               test_the_report_says_which_address_answered,
+               test_the_runner_refuses_and_names_what_is_missing,
+               test_the_runner_pins_the_report_to_the_experiment_it_ran,
                test_the_journal_detects_edits_duplicates_and_dangling_settlements,
                test_two_processes_do_not_each_get_the_whole_budget,
                test_the_lock_survives_a_forced_kill_and_a_crash,

@@ -406,6 +406,12 @@ def _call_openai(idx: int, mdl: str, sys_prompt: str, prompt: str,
     meta = {"requested": mdl, "served": resp.get("model"), "id": resp.get("id"),
             "fp": resp.get("system_fingerprint"),
             "usage_raw": resp.get("usage"),
+            # The address that answered. A report that names the model but not
+            # where it was reached cannot tell a rehearsal against a local stub
+            # from a billed run, and those two must never be read as one number.
+            # Query and fragment are dropped: some gateways carry the credential
+            # there, and this string is written to trial files and the journal.
+            "endpoint": url.split("?", 1)[0].split("#", 1)[0],
             "finish": ((resp.get("choices") or [{}])[0] or {}).get("finish_reason")}
     _meta.value = {k: v for k, v in meta.items() if v is not None}
     u = resp.get("usage") or {}

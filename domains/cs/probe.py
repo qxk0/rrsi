@@ -55,6 +55,7 @@ import os
 import secrets
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -370,6 +371,26 @@ class Journal:
                     served.append(mid)
         return asked, served
 
+    def endpoints(self, exp: str | None = None) -> list[str]:
+        """The addresses that answered, from the same settlements.
+
+        Kept because "which model" is only half of provenance: a rehearsal
+        against a local stub serves a model id too, and the one fact that
+        separates it from a billed run is where the request went. Without this
+        the two are the same row in a report.
+        """
+        out: list[str] = []
+        for rec, bad in self._records():
+            if bad or not rec:
+                continue
+            if exp is not None and rec.get("exp") != exp:
+                continue
+            for row in rec.get("evidence") or []:
+                u = row.get("endpoint")
+                if u and u not in out:
+                    out.append(u)
+        return out
+
 
 def _lock_kind() -> str:
     """Which exclusive-lock primitive this interpreter will use.
@@ -517,6 +538,7 @@ class Ledger:
         self.repriced_usd = 0.0
         self.asked: list[str] = []
         self.served: list[str] = []
+        self.endpoints: list[str] = []
         self.stopped: str | None = None
         self.blocked: str | None = None
         self.state = "ok"
@@ -549,6 +571,7 @@ class Ledger:
                     self._apply(t)
                 if journal and exp:
                     self.asked, self.served = journal.models(exp)
+                    self.endpoints = journal.endpoints(exp)
                 # Seal a torn tail once, so the next reader sums a record
                 # instead of re-deriving a guess -- and cannot charge it twice.
                 self._seal_if_torn(snap)
@@ -705,7 +728,8 @@ class Ledger:
             if rows:
                 for r in rows:
                     ev = {k: r[k] for k in ("requested", "served", "id",
-                                            "finish", "fp", "usage_raw")
+                                            "endpoint", "finish", "fp",
+                                            "usage_raw")
                           if r.get(k) is not None}
                     self.journal.append(
                         {"ev": "settle", "exp": self.exp, "req": r.get("req"),
@@ -740,11 +764,28 @@ class Ledger:
                 self.asked.append(a)
             if s and s not in self.served:
                 self.served.append(s)
+            u = row.get("endpoint")
+            if u and u not in self.endpoints:
+                self.endpoints.append(u)
 
 
 def est_tokens(s: str) -> float:
     cjk = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
     return cjk + (len(s) - cjk) / 3.5
+
+
+def _is_loopback(url: str) -> bool:
+    """Is this address on the operator's own machine?
+
+    Worth a function because it is the one recorded fact that separates a
+    rehearsal from a measurement: a stub serves a `model` field like any
+    provider, so the id in the reply cannot tell them apart, and a report that
+    guessed wrong here would publish a plumbing test as a result.
+    """
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return (host in ("localhost", "::1", "0.0.0.0")
+            or host.startswith("127.") or host.endswith(".local")
+            or host.startswith("192.168.") or host.startswith("10."))
 
 
 def usd(x: float) -> str:
@@ -1537,6 +1578,19 @@ def _run(args) -> int:
                 print(f"\nserved model: nothing was requested in this process "
                       f"(every trial was reused) and no earlier trial recorded "
                       f"one; {asked} is an assumption")
+
+        # Where it went. The model id cannot carry this: a local stub answers
+        # with a `model` field exactly like a provider does, so without the
+        # address a rehearsal and a billed run produce the same table.
+        if ledger.endpoints and not args.dry_run:
+            print(f"endpoint: {', '.join(ledger.endpoints)}")
+            if any(_is_loopback(u) for u in ledger.endpoints):
+                print("  ! that address is on this machine. Whatever answered "
+                      "was not a provider: these numbers are a plumbing test, "
+                      "not a model result, and there is no bill.")
+        elif not args.dry_run and ledger.calls:
+            print("endpoint: not recorded by this run (the settlement predates "
+                  "the field), so 'where it went' is unknown")
 
         # Three different claims about money, kept apart because they are
         # computed from different inputs and only one of them is the provider's

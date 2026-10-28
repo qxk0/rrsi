@@ -196,7 +196,7 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 230 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 253 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the
@@ -493,6 +493,31 @@ checked the same way. `_lock_kind()` reports which platform branch ran, and the
 other branch is recorded as untested rather than implied. `caliber.py` keys its
 journal by `(date, model)` and refuses a same-day re-run unless `--reset-spend`
 is passed; `--max-calls` defaults to the 2 calls the measurement actually needs.
+
+### F18 — a rehearsal was indistinguishable from a measurement
+
+Every trial records `requested` and `served`, and the report prints both. That is
+enough to catch a provider quietly serving an alias. It is not enough to catch the
+other thing that can happen: the same checks run against a local stub, whose
+`/v1/chat/completions` answers `{"model": "deepseek-flash", "usage": {...}}`
+exactly like the provider it imitates. The served id agrees, the token counts look
+plausible, `provider_billed_usd` reads `unknown` either way — and the resulting
+table is a plumbing test that reads as a result. It is also how this repository
+would first be *tested* end to end, so the rehearsal and the measurement would
+have had the same file names and the same digest shape.
+
+Fixed: `_call_openai` records the URL that answered in `last_meta()`, the settle
+carries it as `evidence[].endpoint`, `Journal.endpoints(exp)` reads it back, and
+both reports print it. `_is_loopback` classifies the host, and a loopback address
+prints a warning **above** the numbers — terminal and markdown alike — saying the
+run was not against a provider and nothing in it is a model result. Absent is kept
+absent: the pilot's settlements predate the field, so both its rows read
+`unknown`, which is the truth about a run whose address was never written down.
+
+Evidence: `test_the_report_says_which_address_answered` — a probe run against a
+loopback stub, then `report.py`: the endpoint row names `127.0.0.1:<port>`, the
+warning banner is above the table, and the served id is still printed (a warning
+that suppressed the observation would be its own kind of lie).
 
 ### A probe must not delete the thing it is measuring from
 

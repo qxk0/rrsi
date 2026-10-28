@@ -13,6 +13,12 @@ python3 domains/cs/generalize.py          # H_0 vs evolved across four splits, f
 python3 domains/cs/probe.py --dry-run     # the paid experiment's code path, free
 python3 domains/cs/caliber.py --confirm   # two calls: which model, where the
                                           # reasoning tokens live, cache reported?
+
+# the whole paid sequence in one command: caliber -> smoke -> ten tickets ->
+# report. Refuses without --confirm, without prices, without --max-usd.
+python3 domains/cs/finish.py --confirm --price-in 0.28 --price-out 0.42 \
+    --max-usd 0.05
+python3 domains/cs/report.py              # rebuild the markdown from the files
 ```
 
 `--reset` never deletes: the previous state is renamed to
@@ -248,8 +254,12 @@ and dollars rather than skipped, a second **process** is refused instead of shar
 the cap, a ledger that shrinks is a fault rather than fresh room, a reservation
 written before the journal stored money is priced rather than counted as $0, an
 uncertain reservation is never printed as confirmed usage, and the amount is capped
-in dollars as well as tokens — by counting HTTP requests on a fake endpoint (230
+in dollars as well as tokens — by counting HTTP requests on a fake endpoint (253
 checks, offline; the lock tests spawn real subprocesses and kill one with SIGKILL).
+It also checks the thing that protects against a false result rather than a false
+number: a run against a loopback address must be labelled as one, both in the
+terminal report and in the markdown, or a plumbing test ends up quoted as a model
+result.
 
 The ten hand-written tickets are a **smoke test of the plumbing**, not an effect
 size. If the two arms tie, the result is not "the harness is useless": the
@@ -322,7 +332,9 @@ it never had.
 four requests, provider-reported `in 1550 / out 235 / cache 640 / reasoning 100`.
 It is a smoke test of the plumbing and a pilot sample for the formal ten — it is
 not a result, and the report names it `[pilot]` wherever it would distort a
-comparison.
+comparison. Its settlements also predate the `served` and `endpoint` fields, so
+for that pilot both rows read `unknown` and will keep doing so: the information
+was never written down, and no amount of arithmetic brings it back.
 
 `python3 domains/cs/probe.py --dry-run` runs all ten tickets offline against
 `ScriptedPolicy` and prints `H_0 → H_evo`. That number is **not** a model result:
@@ -333,6 +345,30 @@ otherwise very quotable.
 To produce a real number, steps 1–3 above need an endpoint. Until they run, every
 money figure in this repository is an estimate and `provider_billed_usd` is
 `unknown`.
+
+### The deliverable is a file, not a terminal
+
+The probe prints its report once. That is fine for watching a run and useless as
+evidence: a pasted table loses which experiment it came from, which tickets were
+never measured, and whether a model or a stand-in produced it. So the numbers are
+re-derived from `runs/cs/jobs/` and the spend journal:
+
+```bash
+python3 domains/cs/report.py                     # newest experiment with trials
+python3 domains/cs/report.py --exp 9eae5b --price-in 0.28 --price-out 0.42 \
+        --pilot cs-order-status --billed-usd <the page's number>
+```
+
+It is read-only, and it keeps four things apart that one "cost" line would merge:
+`confirmed` usage, `uncertain` reservations charged at a bound, `reserved_usd`
+(the cap's own unit), and `settled_estimated` (provider counters × configured
+prices). It also prints the **address that answered**. A local stub returns a
+`model` field exactly like a provider, so the served id cannot tell a rehearsal
+from a measurement — the hostname is the one recorded fact that can, and a
+loopback address puts a warning above the table saying nothing in the file is a
+model result. `finish.py` runs the whole sequence (caliber → smoke → ten →
+report) and stops at the first non-zero exit rather than retrying with a bigger
+number.
 
 ## The evolvable object
 

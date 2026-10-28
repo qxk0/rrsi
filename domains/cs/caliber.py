@@ -279,6 +279,10 @@ def _measure(args, ledger_path: Path, asked: str) -> int:
         print(f"    requested      : {r['meta'].get('requested') or '(not reported)'}")
         print(f"    served         : {r['meta'].get('served') or '(not reported)'}")
         print(f"    response id    : {r['meta'].get('id') or '(not reported)'}")
+        # Where it went, beside what answered. Without this the two calls below
+        # are "which model" with no way to tell whether the thing on the other
+        # end was a provider or a stub on localhost.
+        print(f"    endpoint       : {r['meta'].get('endpoint') or '(not reported)'}")
         print(f"    finish_reason  : {r['meta'].get('finish') or '(not reported)'}")
         print(f"    fingerprint    : {r['meta'].get('fp') or '(not reported)'}")
         print(f"    usage_raw      : "
