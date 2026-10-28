@@ -92,6 +92,10 @@ def main() -> int:
     ap.add_argument("--max-calls", type=int, default=80)
     ap.add_argument("--max-tokens", type=int, default=120_000)
     ap.add_argument("--limit", type=int, default=10)
+    ap.add_argument("--k", type=int, default=1,
+                    help="trials per ticket. k>1 buys within-ticket stability, "
+                         "not sample size: it does not add a ticket, and one "
+                         "ticket is still worth 0.1 of S")
     ap.add_argument("--billed-usd", type=float, default=None,
                     help="optional: the provider's total for the probe, so the "
                          "report can print a difference instead of `unknown`")
@@ -121,10 +125,11 @@ def main() -> int:
               "only cap that survives the token estimator being wrong, and it is "
               "yours to set, not mine to guess.")
         return 3
-    if args.max_calls < 2 * args.limit:
+    if args.max_calls < 2 * args.limit * args.k:
         print(f"refusing: --max-calls {args.max_calls} cannot cover "
-              f"{args.limit} tickets x 2 arms. A run that is guaranteed to stop "
-              f"halfway measures nothing; raise it or lower --limit.")
+              f"{args.limit} tickets x {args.k} trial(s) x 2 arms = "
+              f"{2 * args.limit * args.k}. A run that is guaranteed to stop "
+              f"halfway measures nothing; raise it or lower --limit/--k.")
         return 3
 
     try:
@@ -153,7 +158,8 @@ def main() -> int:
               ("caliber (2 calls, ${:.4f})".format(caliber_cap),
                args.skip_caliber),
               ("smoke (1 ticket, ${:.4f})".format(smoke_cap), args.skip_smoke),
-              (f"{args.limit} tickets (${args.max_usd:.4f})", False)) if not skip))
+              (f"{args.limit} tickets x k={args.k} (${args.max_usd:.4f})",
+               False)) if not skip))
     print(f"  worst case     : ${spent_worst:.4f} across the stages, each capped "
           f"separately. A stage that stops early spends less, never more.")
     print(f"  journal        : {ledger or 'runs/cs/probe_spend.jsonl'}")
@@ -198,7 +204,8 @@ def main() -> int:
 
     # 3. the ten
     code, out = _run(f"step 3/4 — {args.limit} tickets, paired",
-                     base + ["--limit", str(args.limit), "--confirm",
+                     base + ["--limit", str(args.limit), "--k", str(args.k),
+                           "--confirm",
                              "--max-calls", str(args.max_calls),
                              "--max-tokens", str(args.max_tokens),
                              "--max-usd", str(args.max_usd)] + common)

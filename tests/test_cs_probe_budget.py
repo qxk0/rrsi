@@ -633,11 +633,12 @@ def test_the_runner_refuses_and_names_what_is_missing():
 
         code, out = _run_finish(["--confirm", "--price-in", "0.28",
                                  "--max-usd", "0.05", "--limit", "10",
-                                 "--max-calls", "8"])
-        check("finish: a call cap that cannot cover 10 tickets x 2 arms is refused "
+                                 "--k", "2", "--max-calls", "20"])
+        check("finish: a call cap that cannot cover tickets x k x arms is refused "
               "before it starts", code == 3, f"exit={code}")
-        check("finish: and it does the arithmetic out loud",
-              "cannot cover" in out, out[-200:])
+        check("finish: and it does the arithmetic out loud, k included",
+              "cannot cover" in out and "x 2 trial(s) x 2 arms = 40" in out,
+              out[-200:])
 
         code, out = _run_finish(["--confirm", "--price-in", "0.28",
                                  "--max-usd", "0.05", "--max-calls", "40"])
