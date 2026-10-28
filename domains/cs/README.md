@@ -254,7 +254,7 @@ and dollars rather than skipped, a second **process** is refused instead of shar
 the cap, a ledger that shrinks is a fault rather than fresh room, a reservation
 written before the journal stored money is priced rather than counted as $0, an
 uncertain reservation is never printed as confirmed usage, and the amount is capped
-in dollars as well as tokens — by counting HTTP requests on a fake endpoint (261
+in dollars as well as tokens — by counting HTTP requests on a fake endpoint (265
 checks, offline; the lock tests spawn real subprocesses and kill one with SIGKILL).
 It also checks the thing that protects against a false result rather than a false
 number: a run against a loopback address must be labelled as one, both in the
@@ -327,14 +327,48 @@ it never had.
 
 ### Where this stands
 
-**No paired run against a real model has happened.** The spend journal
-`runs/cs/probe_spend.jsonl` holds one paid pilot: `cs-order-status`, both arms,
-four requests, provider-reported `in 1550 / out 235 / cache 640 / reasoning 100`.
-It is a smoke test of the plumbing and a pilot sample for the formal ten — it is
-not a result, and the report names it `[pilot]` wherever it would distort a
-comparison. Its settlements also predate the `served` and `endpoint` fields, so
-for that pilot both rows read `unknown` and will keep doing so: the information
-was never written down, and no amount of arithmetic brings it back.
+**One paired run against a real model has happened.** `experiment 89d4b4`,
+2026-10-28, `deepseek-flash` at `api.deepseek.com` (requested and served agree),
+ten tickets, `k=1`, both arms, 10/10 measured:
+
+```
+H_0   0.20   (cs-order-status, cs-kb-policy)
+H_evo 0.30   (+ cs-refund-happy)
+gain  +0.10  -- one ticket, i.e. inside the noise of n=10
+excluding the pilot ticket: n=9, 0.11 -> 0.22, +0.11
+```
+
+**The informative part is not the gain, it is why it is so small.** Eight of the
+ten tickets fail in both arms with *identical* reasons, and two of them
+(`cs-order-clarify`, `cs-member-benefits`) fail at `steps=0`: the model answered
+without calling a single tool. All four evolvable seams — validation, retry,
+error handling, goal splitting — sit *behind* a tool call, so a model that
+answers from the prompt bypasses the entire harness and both arms behave
+identically. The one ticket that improved is the one where the model did call
+tools: `cs-refund-happy` went from 1 step (fail) to 3 steps (pass).
+
+So this run does **not** say the harness is useless. It says the ten hand-written
+tickets, against this model, do not reach the mechanism being measured. The
+scripted brain on the same tickets goes 0.40 → 1.00, and the entire difference is
+"a script always calls a tool".
+
+Cost, and the four claims kept apart: `confirmed` 55 calls (`in 21,427 / out
+7,198`, of which 10,496 input tokens were cache hits), `uncertain` 2 (authorised,
+never settled — the provider's own request count says they were served),
+`reserved_usd` $0.0600, `settled_estimated` $0.007533 (miss rate on all input) and
+`settled_with_cache` $0.005990. The invoice — **¥0.05 CNY, 65 requests, 33,829
+tokens** — converts to $0.00704 at 7.10 and lands **inside** that bracket, which
+is what settles the cache question: the discount is real, and a cost model that
+ignores it overstates by about 20%.
+
+Token reconciliation: the journal accounts for 30,913 tokens over 61 settled
+calls, plus 1,466 from two diagnostic calls made outside it, leaving ≈1,450
+tokens — the two un-settled calls, which the page therefore proves were served.
+
+The earlier pilot (`9eae5b`, `cs-order-status`, 4 requests) is inside the same
+journal and is named `[pilot]` by every report that includes it. Its settlements
+predate the `served` and `endpoint` fields, so for that pilot both rows read
+`unknown` and will keep doing so.
 
 `python3 domains/cs/probe.py --dry-run` runs all ten tickets offline against
 `ScriptedPolicy` and prints `H_0 → H_evo`. That number is **not** a model result:
@@ -342,9 +376,10 @@ it measures the scaffold against a deterministic five-rule stand-in. The probe
 prints that sentence itself, at the bottom of every dry run, because the table is
 otherwise very quotable.
 
-To produce a real number, steps 1–3 above need an endpoint. Until they run, every
-money figure in this repository is an estimate and `provider_billed_usd` is
-`unknown`.
+`provider_billed_usd` is no longer `unknown` for the run above, but it is a
+converted figure, not a dollar invoice — the provider bills in CNY. What is still
+unmeasured: `k=2` or more trials per ticket, the generated suite against this
+model, and the `test`/`ood` splits against a paid endpoint.
 
 ### The deliverable is a file, not a terminal
 

@@ -196,7 +196,7 @@ Fixed: `rrsi.llm` gained `BudgetExceeded` and `set_guard(fn)`, consulted
 instead of writing it, and carries the partial bill out on the exception so an
 aborted run still reports what it really spent.
 
-Evidence: `tests/test_cs_probe_budget.py`, 261 checks against a request-counting
+Evidence: `tests/test_cs_probe_budget.py`, 265 checks against a request-counting
 fake endpoint. The load-bearing ones are `a refused attempt sends nothing`
 (0 requests), `the guard is consulted exactly once, not six times`, `one token
 short refuses before sending`, and `no trial file was written for the

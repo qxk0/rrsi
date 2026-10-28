@@ -101,7 +101,8 @@ def trial(jobs: Path, job: str, tid: str, j: int) -> dict | None:
         return None                       # a half-written trial is not a trial
 
 
-def money(jp: Path, exp: str, price_in: float, price_out: float) -> dict:
+def money(jp: Path, exp: str, price_in: float, price_out: float,
+          price_cached: float | None = None) -> dict:
     """The four claims, computed here so the reporter does not need the guard."""
     snap = Journal(jp).snapshot(exp)
     t = snap["totals"]
@@ -126,6 +127,14 @@ def money(jp: Path, exp: str, price_in: float, price_out: float) -> dict:
         "unpriced": t.get("unpriced", 0), "repriced": repriced,
         "reserved_usd": float(t["usd"]) + repriced,
         "settled_usd": (t["in"] * price_in + t["out"] * price_out) / 1e6,
+        # The same counters with cached input priced at the provider's cached
+        # rate. Skipped unless that rate was supplied: assuming the discount is
+        # as wrong in one direction as ignoring it is in the other, and the two
+        # together bracket the invoice instead of guessing it.
+        "settled_cache_usd": (
+            ((t["in"] - t["cached"]) * price_in + t["cached"] * price_cached
+             + t["out"] * price_out) / 1e6
+            if price_cached is not None else None),
         "bad": t["bad"], "legacy": t["legacy"],
         "reserved_calls": t["reserved_calls"], "settled_calls": t["settled_calls"],
     }
@@ -158,7 +167,8 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
             unmeasured.append(tid)
         rows.append((tid, cell))
 
-    m = money(jp, exp, args.price_in, args.price_out)
+    m = money(jp, exp, args.price_in, args.price_out,
+              args.price_cached)
     asked, served = Journal(jp).models(exp)
     eps = Journal(jp).endpoints(exp)
     local = [u for u in eps if _is_loopback(u)]
@@ -332,12 +342,41 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
       f"against: est. input + full max_tokens per call. The cap's unit |")
     A(f"| `settled_estimated` | {usd(m['settled_usd'])} | provider counters × the "
       f"configured prices, before any cache discount |")
+    if args.price_cached is not None and m["cached"]:
+        A(f"| `settled_with_cache` | {usd(m['settled_cache_usd'])} | the same "
+          f"counters, with {m['cached']:,} cached input tokens at "
+          f"${args.price_cached}/M instead of ${args.price_in}/M. A lower "
+          f"bound, not a discount this file granted itself |")
     A(f"| `provider_billed_usd` | "
       + (f"{usd(args.billed_usd)}" if args.billed_usd else "**unknown**")
-      + " | " + ("supplied with `--billed-usd` |" if args.billed_usd else
+      + " | " + ("supplied with `--billed-usd`" if args.billed_usd else
                  "read it off the provider's usage page; nothing here is the "
-                 "invoice |"))
+                 "invoice")
+      + (f": {args.billed_note}" if args.billed_note else "")
+      + " |")
     A("")
+    if args.price_cached is not None and args.billed_usd and m["cached"]:
+        lo, hi = m["settled_cache_usd"], m["settled_usd"]
+        inside = lo <= args.billed_usd <= hi
+        A(f"The bill sits "
+          + ("**inside** the bracket" if inside else "**outside** the bracket")
+          + f" [{usd(lo)}, {usd(hi)}]. "
+          + ("That is the reconciliation this file can offer: the cache "
+             "discount is real, its size is pinned between two arithmetic "
+             "bounds, and the invoice landed between them."
+             if inside else
+             "A bill below the lower bound means a cheaper or different route "
+             "than these prices describe; above the upper bound means usage "
+             "outside this experiment, or a price that is not the one used "
+             "here. Either way the price model is wrong, not the counters."))
+        A("")
+    if args.billed_usd and not (args.price_cached is not None and m["cached"]):
+        A(f"Difference against `settled_estimated`: "
+          f"{usd(args.billed_usd - m['settled_usd'])}. A gap here is "
+          f"information -- wrong price, a cache discount not modelled, or usage "
+          f"outside this experiment -- and it is only meaningful if the bill "
+          f"covers the same requests.")
+        A("")
     if m["reasoning"]:
         A(f"Reasoning tokens reported: {m['reasoning']:,}. Whether they are "
           f"already inside `completion_tokens` is a provider fact this run "
@@ -345,8 +384,17 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
           f"page says otherwise, add {usd(m['reasoning'] * args.price_out / 1e6)}.")
         A("")
     if m["cached"]:
-        A(f"Cache hits reported: {m['cached']:,} input tokens. Not deducted "
-          f"above — the discount rate is the provider's rule, not this file's.")
+        if args.price_cached is not None:
+            A(f"Cache hits: {m['cached']:,} input tokens. Two estimates are "
+              f"printed because the discount is the provider's rule, not this "
+              f"file's: `settled_estimated` bills them at the miss rate, "
+              f"`settled_with_cache` at ${args.price_cached}/M. The invoice "
+              f"decides which is right, and it should land between them.")
+        else:
+            A(f"Cache hits reported: {m['cached']:,} input tokens. Not deducted "
+              f"above — the discount rate is the provider's rule, not this "
+              f"file's. Pass `--price-cached` to bracket the invoice instead of "
+              f"guessing one side of it.")
         A("")
     if m["unpriced"]:
         A(f"{m['unpriced']} reservation(s) carried no rate (they predate the "
@@ -399,6 +447,13 @@ def main() -> int:
                     help="experiment digest; default = the newest one with trials")
     ap.add_argument("--price-in", type=float, default=0.0)
     ap.add_argument("--price-out", type=float, default=0.0)
+    ap.add_argument("--price-cached", type=float, default=None,
+                    help="USD per 1M *cached* input tokens, from the provider's "
+                         "rate card. Supplying it adds a lower-bound estimate so "
+                         "the invoice can be bracketed rather than guessed")
+    ap.add_argument("--billed-note", default=None,
+                    help="free text recorded beside the bill, e.g. the original "
+                         "currency and the rate used to convert it")
     ap.add_argument("--billed-usd", type=float, default=None,
                     help="what the provider's usage page says. Omit and the "
                          "report keeps saying `unknown`, which is the truth")

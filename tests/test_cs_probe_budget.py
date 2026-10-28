@@ -1481,6 +1481,48 @@ def test_a_reservation_that_never_settled_is_not_confirmed():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_the_cache_rate_brackets_the_bill_instead_of_guessing_it():
+    """Two estimates, one invoice, and the invoice has to land between them.
+
+    A cached input token is billed at a different rate, and whether a given
+    request hit the cache is the provider's business -- this code only records
+    the count. So a single "cost" hides a decision it has no right to make:
+    billing every input token at the miss rate overstates, and applying the
+    discount to all of them understates. Printing both bounds turns the invoice
+    into a test of the price model instead of a number to be adjusted until it
+    matches.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_cache_"))
+    try:
+        jp = tmp / "s.jsonl"
+        j = probe.Journal(jp)
+        j.append({"ev": "start", "exp": "e", "ids": [], "set": "legacy", "k": 1,
+                  "model": "m"})
+        j.append({"ev": "reserve", "exp": "e", "req": "a", "calls": 1,
+                  "est_in": 900.0, "est_out": 512.0, "usd": 0.001})
+        # 1,000 input of which 400 were cache hits, and 100 output.
+        j.append({"ev": "settle", "exp": "e", "req": "a", "n": 1, "in": 1000,
+                  "out": 100, "cached": 400})
+
+        m = R.money(jp, "e", 0.15, 0.6)
+        check("cache: without a cached rate there is one estimate and no lower "
+              "bound", abs(m["settled_usd"] - 0.00021) < 1e-9
+              and m["settled_cache_usd"] is None, str(m["settled_usd"]))
+
+        m = R.money(jp, "e", 0.15, 0.6, price_cached=0.003)
+        check("cache: the lower bound prices the 400 hits at the cached rate",
+              abs(m["settled_cache_usd"] - 0.0001512) < 1e-9,
+              str(m["settled_cache_usd"]))
+        check("cache: and it is strictly below the miss-rate estimate",
+              m["settled_cache_usd"] < m["settled_usd"],
+              f"{m['settled_cache_usd']} vs {m['settled_usd']}")
+        check("cache: the gap is the discount, and it is stated",
+              abs((m["settled_usd"] - m["settled_cache_usd"]) - 0.0000588) < 1e-9,
+              str(m["settled_usd"] - m["settled_cache_usd"]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_the_report_says_which_address_answered():
     """Provenance, checked where it can actually be lost: the printed table.
 
@@ -2149,6 +2191,7 @@ def main() -> int:
                test_a_torn_journal_tail_is_charged_not_skipped,
                test_the_report_never_calls_an_uncertain_reservation_confirmed_spend,
                test_a_reservation_that_never_settled_is_not_confirmed,
+               test_the_cache_rate_brackets_the_bill_instead_of_guessing_it,
                test_the_report_says_which_address_answered,
                test_the_runner_refuses_and_names_what_is_missing,
                test_the_runner_pins_the_report_to_the_experiment_it_ran,
