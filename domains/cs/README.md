@@ -379,12 +379,44 @@ Both figures include the spend of a pre-fix attempt under the same digest (55 an
 report states that difference on its own line rather than folding it into a
 per-ticket average.
 
-The first invoice read — **¥0.05 CNY, 65 requests, 33,829 tokens** — covers only
-the runs before the environment fix. It converts to $0.00704 at 7.10 and landed
-inside the bracket [$0.005990, $0.007533], which is what settles the cache
-question: the discount is real, and a model that ignores it overstates by ~20%.
-The two later runs need a fresh page read; until then their `provider_billed_usd`
-is `unknown` and no cost figure above is an invoice.
+### The invoice, reconciled twice
+
+Two reads of the provider's usage page bracket everything this repository has
+spent with this key:
+
+| read | ¥ | requests | tokens |
+|---|---|---|---|
+| after the first ten-ticket run | 0.05 | 65 | 33,829 |
+| after both runs and the forced split | 0.13 | 192 | 108,582 |
+
+**Requests match exactly, both times.** The journal reserves one record per
+request before sending it, and 192 reservations is what the page counts — which
+means every reservation corresponds to a request that actually left the process,
+including two that never settled.
+
+**Tokens match once the two off-book sources are added.** 105,666 tokens are in
+settled records; two diagnostic calls made before the run (to learn that thinking
+is on and that reasoning sits inside `completion_tokens`) were deliberately made
+outside the journal, 1,466 tokens; and 1,450 tokens belong to the two calls that
+were reserved and never settled. `105,666 + 1,466 + 1,450 = 108,582`, exact. The
+first read implied the same 1,450 for those two calls, independently.
+
+Money is the one figure that does not close exactly. At 7.10 CNY/USD the page is
+$0.0183; a cache-aware estimate from our own counters is $0.01953 (6% high) and a
+miss-rate estimate is $0.02614 (43% high). So the invoice lands **just below** the
+bracket the report prints. Four causes are consistent with that and none can be
+separated from outside: a two-decimal CNY total is already ±3.8%; cached input may
+be reported at a slightly better rate than the rate card's headline; some input
+the provider counted as a hit we billed as a miss; and a small amount of the
+page's total may not be ours. The honest summary is the ordering, not the
+percentage: **a cost model that ignores the cache overstates by ~40%, one that
+applies it overstates by ~5%.**
+
+No report claims a per-experiment invoice. The page is cumulative for the key, so
+attributing it to one experiment would be a fabricated allocation; `report.py`
+prints the account figure beside the experiment's own estimate instead, with a
+`--billed-note` recording the currency and the rate used.
+
 
 The earlier pilot (`9eae5b`, `cs-order-status`, 4 requests) is inside the same
 journal and is named `[pilot]` by every report that includes it. Its settlements
