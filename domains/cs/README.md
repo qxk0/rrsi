@@ -254,7 +254,7 @@ and dollars rather than skipped, a second **process** is refused instead of shar
 the cap, a ledger that shrinks is a fault rather than fresh room, a reservation
 written before the journal stored money is priced rather than counted as $0, an
 uncertain reservation is never printed as confirmed usage, and the amount is capped
-in dollars as well as tokens — by counting HTTP requests on a fake endpoint (256
+in dollars as well as tokens — by counting HTTP requests on a fake endpoint (261
 checks, offline; the lock tests spawn real subprocesses and kill one with SIGKILL).
 It also checks the thing that protects against a false result rather than a false
 number: a run against a loopback address must be labelled as one, both in the

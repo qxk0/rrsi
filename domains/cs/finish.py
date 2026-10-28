@@ -244,6 +244,12 @@ def main() -> int:
     report_argv = [str(HERE / "report.py"), "--exp", exp,
                    "--price-in", str(args.price_in),
                    "--price-out", str(args.price_out)]
+    if not args.skip_smoke:
+        # The smoke ticket also appears in the formal set, and it was debugged
+        # first -- so its paired outcome is a pilot sample, not an independent
+        # one. Naming it lets the report print the gain with and without; leaving
+        # it unnamed would quietly let one of ten tickets carry extra weight.
+        report_argv += ["--pilot", SMOKE_TICKET]
     if ledger:
         report_argv += ["--spend-ledger", ledger]
     if args.billed_usd:

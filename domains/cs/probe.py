@@ -659,8 +659,13 @@ class Ledger:
 
     @property
     def unsettled(self) -> int:
-        """Requests that may have been processed but whose usage never arrived."""
-        return max(0, self.reserved_calls - self.settled_calls)
+        """Requests that may have been processed but whose usage never arrived.
+
+        A torn tail is already counted in `uncertain` (it has a seal record and
+        no settle), so it is subtracted here: charging it twice would make the
+        report claim two unknown calls where there is one.
+        """
+        return max(0, self.reserved_calls - self.settled_calls - self.uncertain)
 
     @property
     def est(self) -> float:
@@ -1437,12 +1442,22 @@ def _run(args) -> int:
         # rather than only in the banner is deliberate -- this block is what gets
         # copied into a write-up, and "est 12,340" with no qualifier reads as a
         # measurement.
-        confirmed = max(0, ledger.calls - ledger.uncertain)
+        # A reservation that never settled is *not* confirmed, even when the
+        # process that made it died before it could record the reply: the
+        # request was sent, the usage is unknown, and calling that confirmed
+        # would be the one mislabel this whole block exists to prevent.
+        # `settled_calls` is the honest numerator: a seal or a timeout marker has
+        # no settle of its own, so subtracting `uncertain` from it counts twice.
+        unknown = max(0, ledger.calls - ledger.settled_calls)
+        unsettled = ledger.unsettled
+        confirmed = ledger.settled_calls
         print(f"  spent by this experiment: {ledger.calls} calls "
               f"({confirmed} confirmed"
-              + (f", {ledger.uncertain} uncertain"
+              + (f", {unknown} uncertain"
                  + (f" -- {ledger.torn} of them from an unreadable line"
-                    if ledger.torn else "") if ledger.uncertain else "")
+                    if ledger.torn else "")
+                 + (f", {unsettled} reserved with no settlement"
+                    if unsettled else "") if unknown else "")
               + f"), est {ledger.est:,.0f} (in {ledger.est_in:,.0f} + out "
               f"{ledger.est_out:,.0f})"
               + (f", ${ledger.est_usd:.4f}" if args.max_usd else ""))
@@ -1460,13 +1475,15 @@ def _run(args) -> int:
         print(f"  confirmed : {confirmed} call(s), in {ledger.actual_in:,} out "
               f"{ledger.actual_out:,} -- usage the endpoint reported and a trial "
               f"recorded")
-        print(f"  uncertain : {ledger.uncertain} call(s) "
+        print(f"  uncertain : {unknown} call(s) "
               + ("charged at a worst-case bound"
                  + (f", {ledger.torn} of them an unreadable journal line"
                     if ledger.torn else "")
-                 + "; their usage was never recorded, so they are inside the cap "
-                   "and outside the measurements"
-                 if ledger.uncertain else
+                 + (f", {unsettled} reserved and never settled (the request may "
+                    f"have been served; its usage was never recorded)"
+                    if unsettled else "")
+                 + "; they are inside the cap and outside the measurements"
+                 if unknown else
                  "-- every call here has a reported usage"))
         print(f"  estimated : {ledger.est:,.0f} est. tokens"
               + (f", {usd(ledger.est_usd)} reserved -- the cap's unit, not a "

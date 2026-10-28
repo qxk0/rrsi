@@ -1429,6 +1429,58 @@ def test_the_report_never_calls_an_uncertain_reservation_confirmed_spend():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_a_reservation_that_never_settled_is_not_confirmed():
+    """The failure an aborted real run actually produced, on 2026-10-28.
+
+    Two calls were authorised; the first came back and was settled; the second
+    was sent, the reply arrived truncated, and the process died before it could
+    charge it. The job's mouth was a line saying `confirmed 57, uncertain 0 --
+    every call here has a reported usage` -- which was false for two of them.
+
+    A clean run makes `reserved == settled`, so both a right and a wrong formula
+    agree there; only a reservation without a settlement separates them. That is
+    the case this fixes, and it is the one the money cap is most tempted to
+    forget, because the money was spent.
+    """
+    tmp = Path(tempfile.mkdtemp(prefix="probe_unsettled_"))
+    try:
+        jp = tmp / "s.jsonl"
+        j = probe.Journal(jp)
+        j.append({"ev": "start", "exp": "e", "ids": [], "set": "legacy", "k": 1,
+                  "model": "m"})
+        j.append({"ev": "reserve", "exp": "e", "req": "a", "calls": 1,
+                  "est_in": 100.0, "est_out": 512.0, "usd": 0.001})
+        j.append({"ev": "settle", "exp": "e", "req": "a", "n": 1, "in": 90,
+                  "out": 20})
+        j.append({"ev": "reserve", "exp": "e", "req": "b", "calls": 1,
+                  "est_in": 100.0, "est_out": 512.0, "usd": 0.001})
+
+        t = probe.Journal(jp).snapshot("e")["totals"]
+        check("unsettled: the journal counts two reservations, one settlement",
+              t["reserved_calls"] == 2 and t["settled_calls"] == 1,
+              f"{t['reserved_calls']}/{t['settled_calls']}")
+
+        m = R.money(jp, "e", 0.15, 0.6)
+        check("unsettled: confirmed counts settlements, not authorisations",
+              m["confirmed"] == 1, str(m["confirmed"]))
+        check("unsettled: the un-settled reservation is uncertain, and is charged",
+              m["uncertain"] == 1 and m["reserved_calls"] == 2,
+              f"{m['uncertain']} / {m['reserved_calls']}")
+        check("unsettled: it is named as never-settled, not as a torn line",
+              m["unsettled"] == 1 and m["torn"] == 0,
+              f"{m['unsettled']} / torn {m['torn']}")
+
+        # And the ledger keeps the distinction available to the probe's own print.
+        led = probe.Ledger(10, 10 ** 9, journal=probe.Journal(jp), exp="e",
+                           call_ceiling={"est_in": 100.0, "est_out": 512.0,
+                                         "usd": 0.001})
+        check("unsettled: Ledger.unsettled agrees with the report",
+              led.unsettled == 1 and led.settled_calls == 1,
+              f"{led.unsettled} / {led.settled_calls}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_the_report_says_which_address_answered():
     """Provenance, checked where it can actually be lost: the printed table.
 
@@ -2096,6 +2148,7 @@ def main() -> int:
                test_the_probe_records_requested_and_served_separately_per_call,
                test_a_torn_journal_tail_is_charged_not_skipped,
                test_the_report_never_calls_an_uncertain_reservation_confirmed_spend,
+               test_a_reservation_that_never_settled_is_not_confirmed,
                test_the_report_says_which_address_answered,
                test_the_runner_refuses_and_names_what_is_missing,
                test_the_runner_pins_the_report_to_the_experiment_it_ran,

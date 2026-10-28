@@ -109,10 +109,18 @@ def money(jp: Path, exp: str, price_in: float, price_out: float) -> dict:
     if t.get("unpriced"):
         repriced = (float(t.get("unpriced_in") or 0) * price_in
                     + float(t.get("unpriced_out") or 0) * price_out) / 1e6
+    # A reservation with no settlement is not confirmed usage, however the run
+    # ended: the request was authorised, it may well have been served, and its
+    # usage is unknown. `settled_calls` is therefore the only honest numerator
+    # for `confirmed` -- a seal or a timeout marker has no settle of its own, so
+    # subtracting `uncertain` from it would count those twice.
+    unknown = max(0, t["reserved_calls"] - t["settled_calls"])
+    unsettled = max(0, unknown - t["uncertain"])
     return {
         "state": snap["state"], "problems": snap["problems"],
-        "calls": t["calls"], "uncertain": t["uncertain"], "torn": t["torn"],
-        "confirmed": max(0, t["calls"] - t["uncertain"]),
+        "calls": t["calls"], "uncertain": unknown,
+        "torn": t["torn"], "unsettled": unsettled,
+        "confirmed": t["settled_calls"],
         "in": t["in"], "out": t["out"], "cached": t["cached"],
         "reasoning": t["reasoning"],
         "unpriced": t.get("unpriced", 0), "repriced": repriced,
@@ -316,7 +324,10 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
     A(f"| confirmed | {m['confirmed']} call(s), in {m['in']:,} out {m['out']:,} | "
       f"the endpoint reported usage and a trial recorded it |")
     A(f"| uncertain | {m['uncertain']} call(s) | reserved, no usage ever came "
-      f"back; charged to the cap at the worst case, **not** counted as usage |")
+      f"back; charged to the cap at the worst case, **not** counted as usage"
+      + (f". {m['unsettled']} of them were authorised and never settled -- the "
+         f"request may have been served" if m["unsettled"] else "")
+      + " |")
     A(f"| `reserved_usd` | {usd(m['reserved_usd'])} | what the guard authorised "
       f"against: est. input + full max_tokens per call. The cap's unit |")
     A(f"| `settled_estimated` | {usd(m['settled_usd'])} | provider counters × the "
@@ -356,6 +367,15 @@ def build(exp_rec: dict, jp: Path, args) -> tuple[str, dict]:
       "of one ticket moves it by 0.1.")
     A("- The input-token estimator behind the token cap is a heuristic; the "
       "report's `reserved_usd` inherits its error.")
+    trial_calls = sum(pt(c[a])[0] for _t, c in rows for a in arms)
+    excess = m["settled_calls"] - trial_calls
+    if excess > 0:
+        A(f"- The journal settles {m['settled_calls']} call(s) for this "
+          f"experiment, but the trial files on disk account for {trial_calls}. "
+          f"The difference ({excess}) was spent by an attempt whose trials are "
+          f"not part of this table — typically a run that aborted on a wrong "
+          f"budget or protocol. That money is real and it is in none of the rows "
+          f"above, so the per-ticket costs sum to less than `settled_estimated`.")
     A("- The served model is the endpoint's claim about its own id, not proof of "
       "the deployment, its price, or the bill.")
     A("- " + ("The endpoint is on this machine: no provider answered and there "
