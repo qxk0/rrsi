@@ -398,43 +398,50 @@ Both figures include the spend of a pre-fix attempt under the same digest (55 an
 report states that difference on its own line rather than folding it into a
 per-ticket average.
 
-### The invoice, reconciled twice
+### The invoice, reconciled three times
 
-Two reads of the provider's usage page bracket everything this repository has
-spent with this key:
+Three reads of the provider's usage page, each cumulative for the key:
 
 | read | ¥ | requests | tokens |
 |---|---|---|---|
 | after the first ten-ticket run | 0.05 | 65 | 33,829 |
 | after both runs and the forced split | 0.13 | 192 | 108,582 |
+| after the `k=2` runs | 0.22 | 346 | 197,024 |
 
-**Requests match exactly, both times.** The journal reserves one record per
-request before sending it, and 192 reservations is what the page counts — which
-means every reservation corresponds to a request that actually left the process,
-including two that never settled.
+The first two matched **exactly** on requests (65 = 65, 192 = 192) and, once the
+off-book sources were added, on tokens too. The third read does not, and the
+difference is itself informative:
 
-**Tokens match once the two off-book sources are added.** 105,666 tokens are in
-settled records; two diagnostic calls made before the run (to learn that thinking
-is on and that reasoning sits inside `completion_tokens`) were deliberately made
-outside the journal, 1,466 tokens; and 1,450 tokens belong to the two calls that
-were reserved and never settled. `105,666 + 1,466 + 1,450 = 108,582`, exact. The
-first read implied the same 1,450 for those two calls, independently.
+| | journal | page | difference |
+|---|---|---|---|
+| requests | 358 reserved | 346 | **−12** |
+| tokens | 175,183 settled + 1,466 diagnostic = 176,649 | 197,024 | **+20,375** |
 
-Money is the one figure that does not close exactly. At 7.10 CNY/USD the page is
-$0.0183; a cache-aware estimate from our own counters is $0.01953 (6% high) and a
-miss-rate estimate is $0.02614 (43% high). So the invoice lands **just below** the
-bracket the report prints. Four causes are consistent with that and none can be
-separated from outside: a two-decimal CNY total is already ±3.8%; cached input may
-be reported at a slightly better rate than the rate card's headline; some input
-the provider counted as a hit we billed as a miss; and a small amount of the
-page's total may not be ours. The honest summary is the ordering, not the
-percentage: **a cost model that ignores the cache overstates by ~40%, one that
-applies it overstates by ~5%.**
+The two halves point in opposite directions and both land in `d473db`, the run
+whose settlement path was broken (F20). Its 89 reservations produced 44
+settlements; the 45 unpaired ones are where 20,375 tokens (416 each, an ordinary
+ticket-sized call) come from — so most of them were served after all. But 12 of
+the 166 reservations added since the previous read have no billed request
+behind them at all, and every candidate for those 12 is inside the same broken
+run. The plain reading: a reservation is an *authorisation*, and in a run where
+the charge path is broken an authorisation can be counted for a request that
+never left. At `k=1`, where `charge()` never missed, the two counts matched.
+
+That gap is not resolvable from this side. Every settlement carries the
+provider's own response `id`, so a human with the dashboard's request log can
+match them one by one; nothing in this repository can.
+
+Money lands **inside** the bracket for the first time. At 7.10 CNY/USD the page
+is $0.03099; the cache-aware estimate for the 309 settled calls is $0.02974 (4%
+below the bill) and the miss-rate estimate is $0.04147 (25% above it). The 20,375
+tokens of un-settled usage sit in the 4% gap and plausibly account for it — but
+"plausibly" is the word, because their input/output split was never recorded.
 
 No report claims a per-experiment invoice. The page is cumulative for the key, so
 attributing it to one experiment would be a fabricated allocation; `report.py`
 prints the account figure beside the experiment's own estimate instead, with a
 `--billed-note` recording the currency and the rate used.
+
 
 
 The earlier pilot (`9eae5b`, `cs-order-status`, 4 requests) is inside the same
