@@ -145,6 +145,19 @@ def main() -> int:
               "RRSI_API_KEY, or RRSI_VERTEX_PROJECTS. Nothing was spent.")
         return 3
 
+    # A Vertex model id sent to an OpenAI-compatible endpoint is a 400 -- but only
+    # after the calibration has reserved its two calls, so the cap is charged for
+    # an attempt that never had a model behind it. Catching the misconfiguration
+    # here costs nothing and keeps the one number the operator set intact.
+    if (backend == "openai" and not llm._env("RRSI_SEARCH_MODEL")
+            and model == llm.DEFAULT_MODEL):
+        print(f"refusing: the resolved model is the module default "
+              f"{llm.DEFAULT_MODEL!r}, which is a Vertex id, and the backend is "
+              f"openai. That endpoint will reject it, and the calibration is "
+              f"charged for the attempt. Set RRSI_SEARCH_MODEL to the provider's "
+              f"own model id. Nothing was spent.")
+        return 3
+
     caliber_cap = round(max(args.max_usd / 20, 0.002), 4)
     smoke_cap = round(max(args.max_usd / 4, caliber_cap), 4)
     spent_worst = caliber_cap + smoke_cap + args.max_usd

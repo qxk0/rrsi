@@ -647,6 +647,20 @@ def test_the_runner_refuses_and_names_what_is_missing():
         check("finish: and nothing was installed on the llm module",
               llm._guard is None)
 
+    # Configured, but pointed at an OpenAI-compatible endpoint without an id for
+    # it. The module default is a Vertex id; sending it is a 400 *after* the
+    # calibration reserved its two calls, i.e. the cap pays for a mistake that
+    # costs the operator nothing to avoid. This has to be caught for free.
+    with env(RRSI_BACKEND="openai", RRSI_BASE_URL="http://127.0.0.1:1/v1",
+             RRSI_API_KEY="x"):
+        code, out = _run_finish(["--confirm", "--price-in", "0.28",
+                                 "--max-usd", "0.05", "--max-calls", "40"])
+        check("finish: a Vertex model id on an openai backend is refused before "
+              "the first request", code == 3, f"exit={code}")
+        check("finish: and it names the variable to set, and says nothing was "
+              "spent", "RRSI_SEARCH_MODEL" in out and "Nothing was spent" in out,
+              out[-260:])
+
 
 def test_the_runner_pins_the_report_to_the_experiment_it_ran():
     """The report must describe the run that just happened, and nothing else.
